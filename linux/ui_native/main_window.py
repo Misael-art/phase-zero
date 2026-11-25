@@ -801,7 +801,10 @@ class MainWindow(QMainWindow):
                 saved = (getattr(page, "_harness_payload", None) or {}).get("requestedWorkspace", "")
                 dialog = HarnessConnectionDialog(self.root, self, saved_workspace=saved)
             else:
-                dialog = ParameterDialog(action, self)
+                page = self.registry.page_for(self.current_category)
+                suggest = getattr(page, "parameter_defaults", None)
+                defaults = suggest(action) if callable(suggest) else None
+                dialog = ParameterDialog(action, self, defaults=defaults or None)
             if dialog.exec() != ParameterDialog.Accepted:
                 if action.id == "ai.deepseek-harness-start":
                     dialog.key.clear()

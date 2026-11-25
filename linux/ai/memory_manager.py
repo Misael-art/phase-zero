@@ -581,7 +581,7 @@ class Manager:
         return {"ok": True, "state": "practices-verified", "revision": revision, "body": body,
                 "fingerprint": signer, "workspace": "default", "project": PRACTICES_PROJECT, "path": PRACTICES_PATH}
 
-    def publish_practices(self, path, revision):
+    def publish_practices(self, path, revision, passphrase=None):
         signer = self.practices_signer()
         if revision is None or not 1 <= revision <= 999999999:
             raise MemoryError("practices-positive-revision-required")
@@ -595,8 +595,18 @@ class Manager:
         if not body.startswith("# ") or PRACTICES_SIGNATURE in body:
             raise MemoryError("practices-markdown-heading-required")
         payload = f"<!-- phasezero-practices revision: {revision} -->\n{body}"
-        signature = run(["gpg", "--batch", "--local-user", signer, "--armor", "--detach-sign",
-                         "--output", "-"], data=payload.encode()).stdout.decode().strip()
+        if passphrase:
+            # Passphrase on stdin (loopback), payload from a private file: the
+            # secret never reaches argv, logs or a pinentry window.
+            with self.scratch() as temp:
+                payload_path = temp / "practices.md"
+                payload_path.write_bytes(payload.encode())
+                signature = run(["gpg", "--batch", "--pinentry-mode", "loopback", "--passphrase-fd", "0",
+                                 "--local-user", signer, "--armor", "--detach-sign", "--output", "-", payload_path],
+                                data=passphrase.encode() + b"\n").stdout.decode().strip()
+        else:
+            signature = run(["gpg", "--batch", "--local-user", signer, "--armor", "--detach-sign",
+                             "--output", "-"], data=payload.encode()).stdout.decode().strip()
         page = payload + PRACTICES_SIGNATURE + signature + "\n-->\n"
         self.verify_practices(page)
         self.native("write-page", "--workspace", "default", "--project", PRACTICES_PROJECT,
@@ -644,19 +654,60 @@ class Manager:
     def curator_secret(self, fingerprint):
         return any(key["fingerprint"] == fingerprint for key in self.gpg_keys(secret=True))
 
-    def create_curator_key(self):
-        if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) and os.name != "nt":
-            raise MemoryError("practices-key-creation-needs-desktop-session")
+    def create_curator_key(self, passphrase=None):
         uid = f"{PRACTICES_CURATOR_UID} ({socket.gethostname()})"
-        # No --passphrase: gpg-agent asks the person through the system pinentry
-        # window. The passphrase never passes through PhaseZero.
-        run(["gpg", "--batch", "--quick-generate-key", uid, "ed25519", "sign", "0"], timeout=900)
+        if passphrase:
+            if len(passphrase) < 12:
+                raise MemoryError("practices-passphrase-needs-12-characters")
+            # Typed once in the panel and handed over on stdin (loopback): no
+            # unexplained system window and no 60-second pinentry timeout.
+            run(["gpg", "--batch", "--pinentry-mode", "loopback", "--passphrase-fd", "0",
+                 "--quick-generate-key", uid, "ed25519", "sign", "0"],
+                data=passphrase.encode() + b"\n", timeout=300)
+        else:
+            if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) and os.name != "nt":
+                raise MemoryError("practices-key-creation-needs-desktop-session")
+            # CLI fallback: gpg-agent asks through the system pinentry window.
+            run(["gpg", "--batch", "--quick-generate-key", uid, "ed25519", "sign", "0"], timeout=900)
         created = [key for key in self.gpg_keys(secret=True) if uid in key["uids"]]
         if len(created) != 1:
             raise MemoryError("practices-curator-key-not-created")
         return created[0]["fingerprint"]
 
-    def practices_setup(self, key_file=None, source=None):
+    CURATOR_REPO_PATH = "practices/curator.asc"
+
+    def github_curator_key(self, temp):
+        """Curator public key the curator host left in the private memory repo."""
+        config = self.config.get("github")
+        if not config:
+            return None
+        try:
+            remote = self.gh("repos/" + config["repository"] + "/contents/" + self.CURATOR_REPO_PATH)
+        except MemoryError:
+            return None
+        target = temp / "curator.asc"
+        target.write_bytes(base64.b64decode(remote["content"]))
+        return target
+
+    def github_share_curator_key(self, exported):
+        config = self.config.get("github")
+        if not config:
+            return False
+        endpoint = "repos/" + config["repository"] + "/contents/" + self.CURATOR_REPO_PATH
+        try:
+            current = self.gh(endpoint)
+        except MemoryError:
+            current = None
+        if current and base64.b64decode(current["content"]) == exported:
+            return True
+        value = {"message": "Share practices curator public key", "branch": config["branch"],
+                 "content": base64.b64encode(exported).decode()}
+        if current:
+            value["sha"] = current["sha"]
+        self.gh(endpoint, method="PUT", value=value)
+        return True
+
+    def practices_setup(self, key_file=None, source=None, passphrase=None, *, reader=False):
         """Idempotent: trust (or create) the curator key, enroll the practices
         scope, publish the first catalog when this host is the curator, verify."""
         if not shutil.which("gpg"):
@@ -673,6 +724,14 @@ class Manager:
                 raise MemoryError("practices-signer-change-requires-explicit-migration")
             run(["gpg", "--batch", "--import", safe_path(Path(key_file))])
             signer, imported = offered[0]["fingerprint"], True
+        if not signer and not key_file:
+            with self.scratch() as temp:
+                shared = self.github_curator_key(temp)
+                if shared is not None and not any(
+                        PRACTICES_CURATOR_UID in uid for key in self.gpg_keys(secret=True) for uid in key["uids"]):
+                    return self.practices_setup(key_file=shared, source=source)
+        if not signer and reader:
+            raise MemoryError("practices-curator-key-not-found")
         if not signer:
             own = [key["fingerprint"] for key in self.gpg_keys(secret=True)
                    if key["usable"] and any(PRACTICES_CURATOR_UID in uid for uid in key["uids"])]
@@ -681,17 +740,22 @@ class Manager:
             if own:
                 signer = own[0]
             else:
-                signer, created = self.create_curator_key(), True
+                signer, created = self.create_curator_key(passphrase), True
         home = self.practices_home()
         home.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.configure_practices(signer, home)
         curator = self.curator_secret(signer)
+        shared = False
         if curator:
             exported = run(["gpg", "--batch", "--armor", "--export", signer]).stdout
             target = self.practices_public_key()
             target.parent.mkdir(parents=True, exist_ok=True)
             if not target.is_file() or target.read_bytes() != exported:
                 atomic(target, exported)
+            try:
+                shared = self.github_share_curator_key(exported)
+            except MemoryError:
+                shared = False
         try:
             verified = self.practices()
         except MemoryError as error:
@@ -701,12 +765,13 @@ class Manager:
                 return {"ok": True, "state": "practices-awaiting-catalog", "fingerprint": signer,
                         "role": "reader", "imported": imported,
                         "message": "Chave do curador confiada. Sincronize para receber o catálogo assinado."}
-            self.publish_practices(source or PRACTICES_SOURCE, 1)
+            self.publish_practices(source or PRACTICES_SOURCE, 1, passphrase)
             verified = self.practices()
         return {"ok": True, "state": "practices-verified", "fingerprint": signer,
                 "role": "curator" if curator else "reader", "created": created, "imported": imported,
                 "revision": verified["revision"],
-                "publicKey": str(self.practices_public_key()) if curator else None}
+                "publicKey": str(self.practices_public_key()) if curator else None,
+                "sharedOnGithub": bool(curator and shared)}
 
     # ---- readiness checklist ------------------------------------------------
 
@@ -722,6 +787,21 @@ class Manager:
         except (OSError, subprocess.TimeoutExpired):
             return False
         return result.returncode == 0
+
+    def github_login_name(self):
+        cache = self.state / "github-login.json"
+        cached = read_json(cache, {})
+        if cached.get("login") and time.time() - cached.get("at", 0) < 86400:
+            return cached["login"]
+        try:
+            login = run(["gh", "api", "user", "--jq", ".login"], timeout=15).stdout.decode().strip()
+        except MemoryError:
+            return cached.get("login")
+        if re.fullmatch(r"[A-Za-z0-9-]{1,39}", login or ""):
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            write_json(cache, {"login": login, "at": time.time()})
+            return login
+        return None
 
     def readiness(self, status=None):
         status = status or self.status()
@@ -775,9 +855,18 @@ class Manager:
                 step("practices", "Práticas aprovadas", "needs-user",
                      "Requer GnuPG para verificar assinaturas. Instale o pacote gnupg.", None)
             elif not self.config.get("practicesSigner"):
-                step("practices", "Práticas aprovadas", "needs-user",
-                     "Configurar cria a chave do curador neste host (a senha é digitada na janela do sistema) "
-                     "ou confia na chave pública de outro host.", "practices-setup")
+                shared = False
+                if self.config.get("github") and self._gh_authenticated():
+                    with self.scratch() as temp:
+                        shared = self.github_curator_key(temp) is not None
+                if shared:
+                    step("practices", "Práticas aprovadas", "needs-user",
+                         "Outro computador seu já aprovou práticas no repositório privado. "
+                         "Usar as mesmas não pede senha.", "practices-trust")
+                else:
+                    step("practices", "Práticas aprovadas", "needs-user",
+                         "Crie sua assinatura: você inventa uma senha nova no painel e as regras "
+                         "de trabalho dos agentes passam a valer em todos os seus computadores.", "practices-setup")
             elif status.get("state") == "ready":
                 try:
                     verified = self.practices()
@@ -809,9 +898,12 @@ class Manager:
                      "Entrar no GitHub abre o login oficial num terminal; depois crie o repositório privado.",
                      "github-login", optional=True)
             else:
+                login = self.github_login_name()
                 step("destination", "Destino privado", "needs-user",
-                     "GitHub autenticado. Crie ou conecte um repositório privado dedicado à memória.",
-                     "github-create", optional=True)
+                     "GitHub conectado. Criar destino faz um repositório privado só para a memória"
+                     + (f" (sugestão: {login}/phasezero-memoria)." if login else "."),
+                     "github-create", optional=True,
+                     suggestion=f"{login}/phasezero-memoria" if login else None)
         if installed and status.get("keyConfigured"):
             if status.get("recoveryExported"):
                 step("recovery", "Chave de recuperação", "done", "Exportada.", optional=True)
@@ -1034,6 +1126,12 @@ class Manager:
                 "content": base64.b64encode(json.dumps(metadata).encode()).decode()})
         self.config["github"] = config
         self.save()
+        signer = self.config.get("practicesSigner")
+        if signer and shutil.which("gpg") and self.curator_secret(signer):
+            try:  # other hosts joining this repo pick the curator key up from here
+                self.github_share_curator_key(run(["gpg", "--batch", "--armor", "--export", signer]).stdout)
+            except MemoryError:
+                pass
         return {"ok": True, "state": "github-configured", "repository": repository}
 
     def github_pull(self, scopes, temp, *, prefer=None):
@@ -1365,6 +1463,8 @@ class Manager:
             "practices-revision-conflict-or-rollback": "A revisão recebida diverge da versão já aceita. Confira com o curador.",
             "practices-gnupg-required": "Instale o GnuPG (pacote gnupg) para criar ou verificar a assinatura das práticas.",
             "memory-service-not-ready-run-repair": "O serviço da memória não respondeu. Use Reparar e tente de novo.",
+            "practices-curator-key-not-found": "Não achei a chave do curador. Conecte o mesmo repositório GitHub do outro computador ou selecione o arquivo practices-curator.asc copiado dele.",
+            "practices-passphrase-needs-12-characters": "A senha da assinatura precisa ter pelo menos 12 caracteres.",
             "practices-key-creation-needs-desktop-session": "Abra o painel na sessão gráfica: a senha da chave é digitada numa janela do sistema.",
             "practices-curator-key-not-created": "A chave não foi criada (janela de senha fechada ou cancelada). Tente de novo.",
             "practices-key-file-needs-one-usable-public-key": "O arquivo precisa conter uma única chave pública válida do curador.",
@@ -1519,6 +1619,7 @@ def main(argv=None):
     parser.add_argument("--id")
     parser.add_argument("--path")
     parser.add_argument("--source")
+    parser.add_argument("--reader", action="store_true")
     parser.add_argument("--repository")
     parser.add_argument("--create", action="store_true")
     parser.add_argument("--create-project", action="store_true")
@@ -1606,7 +1707,10 @@ def main(argv=None):
                 elif action == "practices":
                     result = manager.practices()
                 elif action == "practices-setup":
-                    result = manager.practices_setup(args.path, args.source)
+                    passphrase = None
+                    if args.passphrase_stdin:
+                        passphrase = sys.stdin.buffer.readline().decode("utf-8").rstrip("\r\n") or None
+                    result = manager.practices_setup(args.path or None, args.source, passphrase, reader=args.reader)
                 elif action in CURATION_ACTIONS:
                     from linux.ai import memory_curation
                     if action == "curate-plan":

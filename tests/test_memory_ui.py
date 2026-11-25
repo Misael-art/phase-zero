@@ -159,3 +159,42 @@ def test_readiness_checklist_drives_the_next_step_button(page):
     assert requested and requested[0].id == "ai.memory-practices-setup"
     page._on_status_failed(STATUS_ID, "timeout")
     assert card.checklist.text() == "" and card.next_step.isHidden()
+
+
+def test_practices_dialog_explains_itself_and_checks_the_passphrase(page):
+    app = QApplication.instance()
+    action = page.by_id["ai.memory-practices-setup"]
+    assert action.stdin_parameter == "passphrase" and "Não precisa buscar nada" in action.guide
+    dialog = ParameterDialog(action, page)
+    assert any("Não é a senha do GitHub" in label.text() for label in dialog.findChildren(type(page.memory_card.state)))
+    field = dialog._fields["passphrase"]
+    again = dialog._confirm_fields["passphrase"]
+    field.setText("curta")
+    again.setText("curta")
+    dialog._validate()
+    assert "12 caracteres" in dialog.error.text() and dialog.result() != ParameterDialog.Accepted
+    field.setText("tres palavras 2026")
+    again.setText("tres palavras 2027")
+    dialog._validate()
+    assert "não conferem" in dialog.error.text()
+    again.setText("tres palavras 2026")
+    dialog._validate()
+    assert dialog.result() == ParameterDialog.Accepted
+    dialog.deleteLater()
+    app.processEvents()
+
+
+def test_github_steps_offer_browser_links_and_a_prefilled_repository(page):
+    login = page.by_id["ai.memory-github-login"]
+    assert ("Criar conta no GitHub", "https://github.com/signup") in login.links
+    page._on_status_ready(STATUS_ID, "", {"installed": True, "service": "active", "readiness": {
+        "state": "needs-user", "next": "destination", "nextAction": "github-create", "steps": [
+            {"id": "destination", "title": "Destino privado", "state": "needs-user", "detail": "x",
+             "action": "github-create", "optional": True, "suggestion": "me/phasezero-memoria"}]}})
+    create = page.by_id["ai.memory-github-create"]
+    defaults = page.parameter_defaults(create)
+    dialog = ParameterDialog(create, page, defaults=defaults)
+    assert dialog._fields["repository"].text() == "me/phasezero-memoria"
+    buttons = [b.property("linkUrl") for b in dialog.findChildren(type(page.memory_card.next_step))]
+    assert "https://github.com/settings/repositories" in buttons
+    dialog.deleteLater()

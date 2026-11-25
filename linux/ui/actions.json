@@ -2598,8 +2598,8 @@
     },
     {
       "name": "ai.memory-practices-setup",
-      "label": "Configurar práticas aprovadas",
-      "command": "linux/pz ai memory practices-setup --json",
+      "label": "Criar minha assinatura de práticas",
+      "command": "linux/pz ai memory practices-setup --passphrase-stdin --json",
       "mutable": true,
       "require_plan": true,
       "module": "IA & Dev",
@@ -2610,8 +2610,8 @@
     },
     {
       "name": "ai.memory-practices-trust",
-      "label": "Confiar no curador de outro host",
-      "command": "linux/pz ai memory practices-setup --path {path} --json",
+      "label": "Usar práticas de outro computador",
+      "command": "linux/pz ai memory practices-setup --reader --path {path} --json",
       "mutable": true,
       "require_plan": true,
       "module": "IA & Dev",

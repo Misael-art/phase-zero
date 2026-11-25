@@ -15,9 +15,10 @@ from PySide6.QtCore import (
     QSize,
     Qt,
     QTimer,
+    QUrl,
     Signal,
 )
-from PySide6.QtGui import QColor, QIcon, QMouseEvent, QPainter, QPen
+from PySide6.QtGui import QColor, QDesktopServices, QIcon, QMouseEvent, QPainter, QPen
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -1007,21 +1008,49 @@ class SwitchControl(QCheckBox):
         painter.drawEllipse(QRectF(knob_x, track.top() + 4, 16, 16))
 
 
+def add_action_guide(layout, action: ActionSpec | None) -> None:
+    """Step-by-step text and "open in browser" buttons for a lay user."""
+    if action is None:
+        return
+    if action.guide:
+        guide = QLabel(action.guide)
+        guide.setWordWrap(True)
+        guide.setTextFormat(Qt.PlainText)
+        guide.setObjectName("parameterGuide")
+        guide.setAccessibleName("Como fazer")
+        layout.addWidget(guide)
+    if action.links:
+        links = QHBoxLayout()
+        for label, url in action.links:
+            button = QPushButton(label)
+            button.setObjectName("secondaryButton")
+            button.setProperty("linkUrl", url)
+            button.setToolTip(url)
+            button.clicked.connect(lambda _checked=False, target=url: QDesktopServices.openUrl(QUrl(target)))
+            links.addWidget(button)
+        links.addStretch(1)
+        layout.addLayout(links)
+
+
 class ParameterDialog(QDialog):
     """Typed argument form; command tokens are never evaluated by a shell."""
 
-    def __init__(self, action: ActionSpec, parent: QWidget | None = None) -> None:
+    def __init__(self, action: ActionSpec, parent: QWidget | None = None,
+                 defaults: dict[str, str] | None = None) -> None:
         super().__init__(parent)
         self.action = action
         self.setWindowTitle(action.title)
-        fit_to_screen(self, 560, 420)
+        fit_to_screen(self, 600, 480 if action.guide else 420)
         layout = QVBoxLayout(self)
         description = QLabel(action.description)
         description.setWordWrap(True)
         description.setObjectName("cardDescription")
         layout.addWidget(description)
+        add_action_guide(layout, action)
+        defaults = defaults or {}
         form = QFormLayout()
         self._fields: dict[str, QWidget] = {}
+        self._confirm_fields: dict[str, QLineEdit] = {}
         for parameter in action.parameters:
             if parameter.kind == "choice":
                 field = QComboBox()
@@ -1061,6 +1090,11 @@ class ParameterDialog(QDialog):
                     note.setWordWrap(True)
                     form.addRow("", note)
                     self._secret_note_added = True
+                if parameter.confirm:
+                    again = QLineEdit()
+                    again.setEchoMode(QLineEdit.Password)
+                    again.setAccessibleName(f"Repita: {parameter.label}")
+                    self._confirm_fields[parameter.name] = again
             else:
                 field = QLineEdit()
                 field.setPlaceholderText(parameter.placeholder)
@@ -1076,11 +1110,28 @@ class ParameterDialog(QDialog):
                     row_layout.addWidget(browse)
                     form.addRow(parameter.label + (":" if parameter.required else " (opcional):"), row)
                     self._fields[parameter.name] = field
+                    if parameter.help:
+                        hint = QLabel(parameter.help)
+                        hint.setWordWrap(True)
+                        hint.setObjectName("cardDescription")
+                        form.addRow("", hint)
                     continue
             field.setAccessibleName(parameter.label)
             form.addRow(parameter.label + (":" if parameter.required else " (opcional):"), field)
             self._fields[parameter.name] = field
+            if parameter.name in self._confirm_fields:
+                form.addRow("Repita para confirmar:", self._confirm_fields[parameter.name])
+            if parameter.help:
+                hint = QLabel(parameter.help)
+                hint.setWordWrap(True)
+                hint.setObjectName("cardDescription")
+                form.addRow("", hint)
+        for name, field in self._fields.items():
+            value = defaults.get(name) or next((p.default for p in action.parameters if p.name == name), "")
+            if value and isinstance(field, QLineEdit) and not field.text():
+                field.setText(value)
         layout.addLayout(form)
+        layout.addStretch(1)
         self.error = QLabel("")
         self.error.setObjectName("errorTitle")
         layout.addWidget(self.error)
@@ -1106,6 +1157,15 @@ class ParameterDialog(QDialog):
         if missing:
             self.error.setText("Preencha: " + ", ".join(missing))
             return
+        for parameter in self.action.parameters:
+            value = values.get(parameter.name, "")
+            if parameter.min_length and value and len(value) < parameter.min_length:
+                self.error.setText(f"{parameter.label}: use pelo menos {parameter.min_length} caracteres.")
+                return
+            again = self._confirm_fields.get(parameter.name)
+            if again is not None and value and again.text().strip() != value:
+                self.error.setText(f"{parameter.label}: as duas digitações não conferem.")
+                return
         self.accept()
 
     def values(self) -> dict[str, str]:
@@ -1664,6 +1724,9 @@ class PreviewDialog(StatefulDialog):
         summary.setWordWrap(True)
         summary.setObjectName("cardDescription")
         self.body.addWidget(summary)
+        if preview_ok and action is not None and not action.parameters:
+            # Parameterless steps (e.g. GitHub sign-in) explain themselves here.
+            add_action_guide(self.body, action)
         if curation_preview:
             path_label = QLabel(result.parsed["path"])
             path_label.setTextFormat(Qt.PlainText)

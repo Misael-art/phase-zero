@@ -18,7 +18,7 @@ BUTTONS = {
         ("scope-add", "Adicionar projeto"), ("device-add", "Cadastrar dispositivo"),
         ("github", "Conectar GitHub"), ("github-create", "Criar destino privado"),
         ("github-login", "Entrar no GitHub"),
-        ("practices-setup", "Configurar práticas"), ("practices-trust", "Confiar em curador"),
+        ("practices-setup", "Criar assinatura de práticas"), ("practices-trust", "Usar práticas de outro PC"),
         ("github-open-backups", "Backups no GitHub"),
         ("github-remove", "Desvincular GitHub"), ("device-remove", "Desvincular dispositivo"),
         ("scope-remove", "Parar compartilhamento"), ("settings", "Frequência e retenção"),
@@ -195,6 +195,7 @@ class MemoryCard(QFrame):
     _STEP_MARKS = {"done": "✓", "pending": "●", "needs-user": "●", "attention": "!", "blocked": "✕"}
     # readiness actions → buttons that already own the parameter dialog.
     _STEP_BUTTONS = {"install": "install", "repair": "repair", "sync": "sync", "practices-setup": "practices-setup",
+                     "practices-trust": "practices-trust",
                      "github-login": "github-login", "github-create": "github-create", "device-add": "device-add",
                      "key-export": "key-export", "automatic-on": "automatic-on"}
 
@@ -214,6 +215,18 @@ class MemoryCard(QFrame):
             self.next_step.setText(f"Próximo passo: {target.get('title')}")
             self.next_step.setToolTip(str(target.get("detail") or ""))
         self.next_step.setVisible(self._next_button is not None)
+
+    def parameter_defaults(self, action):
+        """Host-specific suggestions so a lay user only confirms."""
+        steps = ((self.payload or {}).get("readiness") or {}).get("steps") or []
+        if action.id == "ai.memory-github-create":
+            suggestion = next((s.get("suggestion") for s in steps if s.get("id") == "destination"), None)
+            return {"repository": suggestion} if suggestion else None
+        if action.id == "ai.memory-key-export":
+            from PySide6.QtCore import QStandardPaths
+            documents = QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation) or str(Path.home())
+            return {"path": str(Path(documents) / "phasezero-memoria-recuperacao.gpg")}
+        return None
 
     def run_next_step(self):
         button = getattr(self, "_next_button", None)

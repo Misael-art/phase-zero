@@ -463,6 +463,10 @@ class AiDevPage(BasePage):
         self.quota_card = card
         return card
 
+    def parameter_defaults(self, action):
+        card = getattr(self, "memory_card", None)
+        return card.parameter_defaults(action) if card is not None else None
+
     def _fetch_quota(self) -> None:
         if not self.status_loader.running(_QUOTA_STATUS_ID):
             self.status_loader.fetch(_QUOTA_STATUS_ID, ["ai", "quota", "status", "--json"])

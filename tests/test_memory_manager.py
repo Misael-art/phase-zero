@@ -583,3 +583,57 @@ def test_practices_setup_refuses_a_second_curator(manager, tmp_path, monkeypatch
     monkeypatch.setattr(manager, "status", lambda: {"serverReachable": True})
     with pytest.raises(memory.MemoryError, match="signer-change"):
         manager.practices_setup(key_file=str(public))
+
+
+def test_curator_key_uses_panel_passphrase_and_signs_without_pinentry(manager, tmp_path, monkeypatch):
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+    with pytest.raises(memory.MemoryError, match="12-characters"):
+        manager.create_curator_key("curta")
+    fingerprint = manager.create_curator_key("tres palavras 2026")
+    assert manager.curator_secret(fingerprint)
+    payload = tmp_path / "payload.txt"
+    payload.write_text("hello")
+    for secret, ok in (("senha errada qualquer", False), ("tres palavras 2026", True)):
+        result = subprocess.run(["gpg", "--batch", "--pinentry-mode", "loopback", "--passphrase-fd", "0",
+                                 "--local-user", fingerprint, "--detach-sign", "--output", "-", str(payload)],
+                                input=(secret + "\n").encode(), capture_output=True)
+        assert (result.returncode == 0) is ok
+    manager.config["practicesSigner"] = fingerprint
+    manager.config["scopes"].append({"id": memory.PRACTICES_SCOPE})
+    pages = []
+    monkeypatch.setattr(manager, "native", lambda *a, **k: pages.append(k["data"].decode()))
+    monkeypatch.setattr(manager, "practices", lambda: {"revision": 1, "body": "# Práticas\n\nUma."})
+    catalog = tmp_path / "catalog.md"
+    catalog.write_text("# Práticas\n\nUma.")
+    assert manager.publish_practices(catalog, 1, "tres palavras 2026")["revision"] == 1
+    manager.verify_practices(pages[0])
+
+
+def test_reader_takes_curator_key_from_private_repo_or_explains_where(manager, tmp_path, monkeypatch):
+    monkeypatch.setattr(manager, "status", lambda: {"serverReachable": True})
+    monkeypatch.setattr(manager, "github_curator_key", lambda temp: None)
+    with pytest.raises(memory.MemoryError, match="curator-key-not-found"):
+        manager.practices_setup(reader=True)
+    assert "practices-curator.asc" in memory.Manager.advice("practices-curator-key-not-found")
+    other = tmp_path / "other"
+    other.mkdir(mode=0o700)
+    env = {**os.environ, "GNUPGHOME": str(other)}
+    subprocess.run(["gpg", "--batch", "--pinentry-mode", "loopback", "--passphrase", "",
+                    "--quick-generate-key", "PhaseZero practices curator (main)", "ed25519", "sign", "0"],
+                   env=env, check=True, capture_output=True)
+    exported = subprocess.run(["gpg", "--batch", "--armor", "--export"], env=env, check=True, capture_output=True).stdout
+    subprocess.run(["gpgconf", "--kill", "gpg-agent"], env=env, check=False, capture_output=True)
+
+    def from_repo(temp):
+        path = temp / "curator.asc"
+        path.write_bytes(exported)
+        return path
+
+    manager.config["github"] = {"repository": "me/phasezero-memoria", "repositoryId": 1, "branch": "main"}
+    monkeypatch.setattr(manager, "github_curator_key", from_repo)
+    monkeypatch.setattr(manager, "add_scope", lambda *a, **k: manager.config["scopes"].append(
+        {"id": memory.PRACTICES_SCOPE, "workspace": "default", "project": memory.PRACTICES_PROJECT, "families": ["_rules"]}))
+    monkeypatch.setattr(manager, "practices", lambda: {"revision": 4})
+    result = manager.practices_setup(reader=True)
+    assert result["role"] == "reader" and result["revision"] == 4 and result["imported"]
