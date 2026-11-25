@@ -72,7 +72,7 @@ jq -e 'has("mcpServers") | not' "$XDG_CONFIG_HOME/opencode/opencode.json" >/dev/
 jq -e '.mcp."ai-memory".url | test("^http://127.0.0.1:49374/mcp$")' "$XDG_CONFIG_HOME/opencode/opencode.json" >/dev/null
 jq -e '.servers."ai-memory".url | test("^http://127.0.0.1:49374/mcp$")' "$PZ_WORKSPACE_ROOT/.vscode/mcp.json" >/dev/null
 jq -e '.servers."ai-memory".url | test("^http://127.0.0.1:49374/mcp$")' "$XDG_CONFIG_HOME/Code/User/mcp.json" >/dev/null
-jq -e '.mcpServers."ai-memory".command == "npx"' "$HOME/.cursor/mcp.json" >/dev/null
+jq -e '.mcpServers."ai-memory".url | test("^http://127.0.0.1:49374/mcp$")' "$HOME/.cursor/mcp.json" >/dev/null
 jq -e '.context_servers."ai-memory".url | test("^http://127.0.0.1:49374/mcp$")' "$XDG_CONFIG_HOME/zed/settings.json" >/dev/null
 jq -e '."mcp-storage" | fromjson | .state.config.mcp.mcpServers."ai-memory".url | test("^http://127.0.0.1:49374/mcp$")' "$XDG_CONFIG_HOME/ai.z.zcode/store.json" >/dev/null
 grep -q 'BEGIN PHASEZERO MCP ai-memory' "$HOME/.hermes/config.yaml"

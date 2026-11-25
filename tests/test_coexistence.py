@@ -218,3 +218,20 @@ def test_stdio_only_client_is_not_given_a_missing_npx(tmp_path):
     assert result.returncode == 0, result.stderr
     assert "npx" in result.stderr + result.stdout
     assert not (home / ".config/Claude/claude_desktop_config.json").exists()
+
+
+def test_claude_desktop_uses_ai_memory_bridge_instead_of_npx(tmp_path):
+    env = _absent_clients_env(tmp_path)
+    home = Path(env["HOME"])
+    (home / ".config/Claude").mkdir(parents=True)
+    bridge = home / ".local/bin/ai-memory"
+    bridge.parent.mkdir(parents=True)
+    bridge.write_text("#!/bin/sh\nexit 0\n")
+    bridge.chmod(0o755)
+    result = _bash("bash linux/ai/mcp-manager.sh install ai-memory claude-desktop", env)
+    assert result.returncode == 0, result.stderr
+    import json
+
+    entry = json.loads((home / ".config/Claude/claude_desktop_config.json").read_text())["mcpServers"]["ai-memory"]
+    assert entry == {"command": str(bridge),
+                     "args": ["mcp-bridge", "--no-session-id", "--server-url", "http://127.0.0.1:49374/mcp"]}

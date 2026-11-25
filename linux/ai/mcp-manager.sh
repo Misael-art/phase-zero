@@ -268,10 +268,37 @@ claude_server_json() {
         end'
 }
 
+# Cursor reads remote MCP servers from "url" (streamable HTTP) natively.
+cursor_server_json() {
+    jq 'if (.type == "stdio" or has("command")) then
+          {command: (.command // .url), args: (.args // [])}
+          + (if has("env") then {env: .env} else {} end)
+        else
+          {url: .url} + (if has("headers") then {headers: .headers} else {} end)
+        end
+        + (if has("enabled") then {enabled: .enabled} else {} end)'
+}
+
+# Stdio-only clients (Claude Desktop) reach the local ai-memory server through
+# its own stdio-to-HTTP bridge, so they need neither Node.js nor npx.
+ai_memory_bridge_bin() {
+    local candidate
+    for candidate in "${PZ_LOCAL_BIN:-$HOME/.local/bin}/ai-memory" "$(command -v ai-memory 2>/dev/null || true)"; do
+        [ -n "$candidate" ] && [ -x "$candidate" ] && { printf '%s\n' "$candidate"; return 0; }
+    done
+    return 1
+}
+
 server_json_for_target() {
-    local target="$1" json="$2"
+    local target="$1" json="$2" name="${3:-}" bridge
+    if [ "$name" = "ai-memory" ] && [ "$target" = "claude-desktop" ] && bridge="$(ai_memory_bridge_bin)"; then
+        jq -cn --arg cmd "$bridge" --arg url "$(jq -r '.url' <<< "$json")" \
+            '{command:$cmd,args:["mcp-bridge","--no-session-id","--server-url",$url]}'
+        return 0
+    fi
     case "$target" in
         claude) claude_server_json <<< "$json" ;;
+        cursor) cursor_server_json <<< "$json" ;;
         opencode) opencode_server_json <<< "$json" ;;
         vscode|vscode-user|zcode) vscode_server_json <<< "$json" ;;
         zed) zed_server_json <<< "$json" ;;
@@ -312,7 +339,7 @@ install_json_target() {
     local target="$1" name="$2" json="$3" cfg field server tmp
     cfg="$(json_target_path "$target")"
     field="$(target_field "$target")"
-    server="$(server_json_for_target "$target" "$json")"
+    server="$(server_json_for_target "$target" "$json" "$name")"
     # An entry that launches a missing program is a broken MCP in the client.
     local launcher
     launcher="$(jq -r '.command // empty' <<< "$server")"

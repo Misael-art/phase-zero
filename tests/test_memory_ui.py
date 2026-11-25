@@ -137,3 +137,25 @@ def test_curation_status_keeps_sync_and_curation_independent(page):
     card.update_status({**payload, "operationRunning": True})
     assert not card.buttons["sync"].isEnabled()
     assert card.buttons["curate"].isEnabled()
+
+
+def test_readiness_checklist_drives_the_next_step_button(page):
+    readiness = {"state": "needs-user", "next": "practices", "nextAction": "practices-setup", "steps": [
+        {"id": "runtime", "title": "Programa da memória", "state": "done", "detail": "ai-memory 3.3.1", "optional": False},
+        {"id": "practices", "title": "Práticas aprovadas", "state": "needs-user", "detail": "Configurar cria a chave.",
+         "action": "practices-setup", "optional": False},
+        {"id": "destination", "title": "Destino privado", "state": "needs-user", "detail": "Crie o repositório.",
+         "action": "github-create", "optional": True}]}
+    page._on_status_ready(STATUS_ID, "", {"installed": True, "service": "active", "keyConfigured": True,
+                                          "readiness": readiness})
+    card = page.memory_card
+    assert "✓ Programa da memória" in card.checklist.text()
+    assert "Destino privado (opcional)" in card.checklist.text()
+    assert card.next_step.isVisible() or not card.isVisible()
+    assert card.next_step.text() == "Próximo passo: Práticas aprovadas"
+    requested = []
+    page.action_requested.connect(requested.append)
+    card.next_step.click()
+    assert requested and requested[0].id == "ai.memory-practices-setup"
+    page._on_status_failed(STATUS_ID, "timeout")
+    assert card.checklist.text() == "" and card.next_step.isHidden()

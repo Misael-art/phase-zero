@@ -2597,6 +2597,30 @@
       "plan_command": "linux/pz ai memory status --json"
     },
     {
+      "name": "ai.memory-practices-setup",
+      "label": "Configurar práticas aprovadas",
+      "command": "linux/pz ai memory practices-setup --json",
+      "mutable": true,
+      "require_plan": true,
+      "module": "IA & Dev",
+      "elevated": false,
+      "input_kind": "",
+      "input_label": "",
+      "plan_command": "linux/pz ai memory status --json"
+    },
+    {
+      "name": "ai.memory-practices-trust",
+      "label": "Confiar no curador de outro host",
+      "command": "linux/pz ai memory practices-setup --path {path} --json",
+      "mutable": true,
+      "require_plan": true,
+      "module": "IA & Dev",
+      "elevated": false,
+      "input_kind": "",
+      "input_label": "",
+      "plan_command": "linux/pz ai memory status --json"
+    },
+    {
       "name": "ai.memory-github-open-backups",
       "label": "Backups no GitHub",
       "command": "linux/pz ai memory github-open-backups --json",

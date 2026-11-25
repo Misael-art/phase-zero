@@ -1,5 +1,6 @@
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import tarfile
@@ -500,3 +501,85 @@ def test_unattended_transport_refuses_cleartext_remote_auth(manager, monkeypatch
     monkeypatch.setenv("AI_MEMORY_SERVER_URL", "http://192.0.2.1:49374")
     with pytest.raises(memory.MemoryError, match="https"):
         manager.client_environment()
+
+
+def _ready_status(**extra):
+    base = {"installed": True, "version": "ai-memory 3.3.1", "state": "ready", "service": "active",
+            "serverReachable": True, "recoveryRequired": None, "companionInstalled": True,
+            "keyConfigured": True, "recoveryExported": True, "github": None, "devices": [], "automatic": False}
+    return {**base, **extra}
+
+
+def test_readiness_names_next_step_and_never_blocks_on_optional_items(manager, monkeypatch):
+    monkeypatch.setattr(manager, "_gh_authenticated", staticmethod(lambda: True))
+    integrations = manager.state_home / "phasezero/ai/memory-integrations.json"
+    integrations.parent.mkdir(parents=True, exist_ok=True)
+    integrations.write_text(json.dumps({"ok": False, "clients": [
+        {"client": "claude-code", "ready": True}, {"client": "codex", "ready": False},
+        {"client": "openclaw", "ready": False, "usageBlocked": True}]}))
+    result = manager.readiness(_ready_status(companionInstalled=False))
+    steps = {s["id"]: s for s in result["steps"]}
+    assert steps["clients"]["state"] == "pending" and "Codex" in steps["clients"]["detail"]
+    assert "OpenClaw" not in steps["clients"]["detail"]
+    assert steps["practices"]["action"] == "practices-setup"
+    assert steps["destination"]["action"] == "github-create" and steps["destination"]["optional"]
+    assert result["next"] == "clients" and result["nextAction"] == "repair"
+    integrations.write_text(json.dumps({"ok": True, "clients": [{"client": "claude-code", "ready": True}]}))
+    manager.config["practicesSigner"] = "A" * 40
+    monkeypatch.setattr(manager, "practices", lambda: {"revision": 3})
+    result = manager.readiness(_ready_status())
+    assert result["state"] == "ready"
+    assert next(s for s in result["steps"] if s["id"] == "practices")["detail"] == "Revisão 3 verificada."
+
+
+def test_readiness_points_to_github_login_when_cli_is_signed_out(manager, monkeypatch):
+    monkeypatch.setattr(manager, "_gh_authenticated", staticmethod(lambda: False))
+    steps = {s["id"]: s for s in manager.readiness(_ready_status())["steps"]}
+    assert steps["destination"]["action"] == "github-login"
+    monkeypatch.setattr(manager, "_gh_authenticated", staticmethod(lambda: None))
+    steps = {s["id"]: s for s in manager.readiness(_ready_status())["steps"]}
+    assert "GitHub CLI" in steps["destination"]["detail"]
+
+
+def test_practices_setup_trusts_curator_file_and_waits_for_catalog(manager, tmp_path, monkeypatch):
+    curator_home = tmp_path / "curator-keyring"
+    curator_home.mkdir(mode=0o700)
+    env = {**os.environ, "GNUPGHOME": str(curator_home)}
+    subprocess.run(["gpg", "--batch", "--pinentry-mode", "loopback", "--passphrase", "",
+                    "--quick-generate-key", "PhaseZero practices curator (other)", "ed25519", "sign", "0"],
+                   env=env, check=True, capture_output=True)
+    public = tmp_path / "curator.asc"
+    public.write_bytes(subprocess.run(["gpg", "--batch", "--armor", "--export"], env=env, check=True,
+                                      capture_output=True).stdout)
+    subprocess.run(["gpgconf", "--kill", "gpg-agent"], env=env, check=False, capture_output=True)
+    monkeypatch.setattr(manager, "status", lambda: {"serverReachable": True})
+    enrolled = []
+    monkeypatch.setattr(manager, "add_scope", lambda *a, **k: enrolled.append(a) or
+                        manager.config["scopes"].append({"id": memory.PRACTICES_SCOPE, "workspace": "default",
+                                                         "project": memory.PRACTICES_PROJECT, "families": ["_rules"]}))
+
+    def unavailable():
+        raise memory.MemoryError("practices-page-unavailable")
+
+    monkeypatch.setattr(manager, "practices", unavailable)
+    result = manager.practices_setup(key_file=str(public))
+    assert result["state"] == "practices-awaiting-catalog" and result["role"] == "reader"
+    assert manager.config["practicesSigner"] == result["fingerprint"]
+    assert enrolled and enrolled[0][2] == manager.practices_home()
+    again = manager.practices_setup()
+    assert again["fingerprint"] == result["fingerprint"] and len(enrolled) == 1
+
+
+def test_practices_setup_refuses_a_second_curator(manager, tmp_path, monkeypatch):
+    manager.config["practicesSigner"] = "B" * 40
+    curator_home = tmp_path / "other"
+    curator_home.mkdir(mode=0o700)
+    env = {**os.environ, "GNUPGHOME": str(curator_home)}
+    subprocess.run(["gpg", "--batch", "--pinentry-mode", "loopback", "--passphrase", "",
+                    "--quick-generate-key", "someone else", "ed25519", "sign", "0"], env=env, check=True, capture_output=True)
+    public = tmp_path / "other.asc"
+    public.write_bytes(subprocess.run(["gpg", "--batch", "--armor", "--export"], env=env, check=True, capture_output=True).stdout)
+    subprocess.run(["gpgconf", "--kill", "gpg-agent"], env=env, check=False, capture_output=True)
+    monkeypatch.setattr(manager, "status", lambda: {"serverReachable": True})
+    with pytest.raises(memory.MemoryError, match="signer-change"):
+        manager.practices_setup(key_file=str(public))
