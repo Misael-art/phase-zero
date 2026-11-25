@@ -1371,7 +1371,7 @@ class Manager:
             "practices-signer-change-requires-explicit-migration": "Este host já confia em outro curador. Trocar exige migração revisada.",
             "practices-multiple-curator-keys-use-practices-configure": "Há mais de uma chave de curador. Escolha a impressão digital com practices-configure.",
             "practices-full-gpg-fingerprint-required": "Informe a impressão digital completa (40 ou 64 caracteres).",
-            "command-failed:gpg:2": "O GnuPG recusou a operação (senha cancelada ou chave indisponível). Tente de novo.",
+            "command-failed:gpg:2": "A janela de senha foi cancelada ou fechou sem resposta (ela espera cerca de 1 minuto). Clique de novo e digite a senha quando ela abrir.",
             "command-unavailable-or-timeout:gpg": "A janela de senha expirou. Tente de novo e digite a senha quando ela abrir.",
             "curation-select-memorial": "Selecione o memorial.md que deseja revisar.",
             "curation-memorial-file-required": "Selecione um memorial.md em UTF-8, com título Markdown e até 32 KiB.",
