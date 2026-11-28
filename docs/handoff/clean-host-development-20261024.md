@@ -1,5 +1,65 @@
 # Continuidade PhaseZero em host limpo — 2026-10-24
 
+## Antigravity App com ai-memory — 28/11/2026
+
+Base `3b5ddf87ef11f333b24c78d806f4b61890cb7852`, branch
+`codex/clean-host-dev-bootstrap`. A entrada **Google Antigravity** em
+`linux/pz ai menu` usa o gerenciador de desktops para importar o pacote
+oficial Linux 2.36.0. O plano mostra origem, destino e integridade. No
+`deck` (BigLinux x86_64), a origem oficial publica 213.918.294 bytes e
+CRC32C `ydBZHA==`. A instalação reaproveita o adaptador `antigravity-cli`
+do ai-memory para os arquivos de MCP e hooks compartilhados com o App.
+
+Validado no host pelo checkout. O ai-memory 3.3.1 respondeu à inicialização
+MCP, listou 25 ferramentas e executou `memory_status` no escopo do PhaseZero.
+O teste shell do gerenciador e os quatro testes do importador passaram.
+O pacote oficial foi baixado com autorização do usuário, importado após o
+CRC32C conferido e registrado em `~/.local/share/phasezero/antigravity`.
+O arquivo distribui `Antigravity-x64/antigravity`, com o executável em
+minúsculas. O path aninhado do Fôlego fez o Chromium abortar ao criar
+`SingletonSocket`. O lançador do PhaseZero usa temporários privados em
+disco em `~/.cache/phasezero/antigravity-tmp`. Após a correção, a janela abriu
+no KDE/Wayland e o processo `language_server` do App estabeleceu a conexão
+loopback com o serviço ai-memory em `127.0.0.1:49374`.
+
+O Fôlego serializou a transferência e a importação, com pico estimado de
+384 MiB de RAM e 1756 MiB de disco. A raiz compartilhada atingiu o limite
+de 256 temporários. Foi reutilizada a raiz persistente já registrada para
+o PhaseZero em `~/.cache/phasezero-memory-build/tmp/folego-jobs`. Nenhum
+temporário de outra tarefa foi removido.
+
+Após o OAuth, as duas rodadas `PZ-AGY-REAL-01` e `PZ-AGY-REAL-02`
+executaram `ai-memory/memory_read_page` em `default/misael-art-phase-zero`.
+As duas respostas retornaram o título esperado. O UUID nativo da conversa
+correlacionou a transcrição com os registros de `session-start`,
+`user-prompt`, `pre-tool-use`, `post-tool-use` e `stop`. As rodadas
+ocorreram na mesma conversa avulsa, sem pasta de trabalho, e os hooks
+foram atribuídos a `scratch`. Atribuição ao PhaseZero requer uma nova
+conversa no projeto local, iniciado em modo `Local`.
+O `pz` instalado pelo release 1.22.16 não oferece esse fluxo. Use a entrada
+do checkout durante a validação. Alterações locais preservadas na branch
+de trabalho, com a integração seletiva `wire-agent` já presente no
+checkout. Publicação pendente junto do aceite real.
+
+### Jornada na Central de Controle
+
+**IA & Dev → Ver Antigravity** e a busca em **Aplicativos** abrem o mesmo
+detalhe. Uma ação principal acompanha o estado observado: baixar pelo
+navegador, importar o arquivo local, preparar ai-memory, configurar a
+integração, reparar o atalho ou abrir. A tela mostra versão, estado do
+arquivo e configuração de memória sem inferir sessão Google. O preview
+confere a disponibilidade do pacote selecionado antes da confirmação; a
+importação confere o CRC32C.
+
+Validação no Steam Deck com Qt offscreen, tema escuro 1280×800 usando o
+estado real do gerenciador e tema claro 800×600 com download pendente
+simulado. Os botões ficaram no viewport sem rolagem horizontal. A suíte
+ampla passou em 106 casos e registrou três falhas ligadas ao OpenCode na
+árvore local. O lote final passou em sete testes focados e no teste shell
+do gerenciador de desktops. O ambiente de desenvolvimento exclusivo do PhaseZero
+estava ausente, então foi usado o Python 3.14.7 e PySide6 6.12.0 do
+ambiente gerenciado do Fôlego. A página nova foi exercitada no checkout.
+
 ## Coexistência com instalações existentes e identidade visual — 24/11/2026
 
 Auditoria item a item no host `deck` (Manjaro/BigLinux, Steam Deck, pt-BR),

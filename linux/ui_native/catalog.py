@@ -1048,6 +1048,7 @@ def build_catalog(root: Path, platform_name: str | None = None) -> list[ActionSp
         ("ai.desktop.claude.status", "claude-desktop", "Status Claude Desktop"),
         ("ai.desktop.codex.status", "codex-desktop", "Status Codex Desktop"),
         ("ai.desktop.qwen.status", "qwen-code-desktop", "Status Qwen Code Desktop"),
+        ("ai.desktop.antigravity.status", "antigravity", "Status Google Antigravity"),
     ):
         args = ("ai", "product-status", app_id)
         actions.append(_a(
@@ -1062,6 +1063,26 @@ def build_catalog(root: Path, platform_name: str | None = None) -> list[ActionSp
         ("ai", "codex", "status"), "system-search", badge="JSON",
         status_args=("ai", "codex", "status"),
     ))
+    actions.extend([
+        replace(_a(
+            "ai.desktop.antigravity.install", "IA & Dev", "Instalar Google Antigravity",
+            "Importa o pacote oficial do Antigravity App e prepara a integração com ai-memory.",
+            ("ai", "desktop", "install-antigravity", "{input}"), "system-software-install",
+            mutable=True, preview=("ai", "desktop", "plan-antigravity", "{input}"),
+            input_kind="file", input_label="Pacote do Antigravity",
+            parameters=(ActionParameter(
+                "input", "Pacote do Antigravity", "file", required=False,
+                placeholder="Antigravity.tar.gz",
+                help="Selecione o arquivo compactado baixado do Google. Em branco, o PhaseZero procura em Downloads.",
+            ),),
+        ), guide="O PhaseZero confere o arquivo, instala o aplicativo para este usuário e prepara a memória local."),
+        replace(_a(
+            "ai.desktop.antigravity.configure", "IA & Dev", "Configurar ai-memory no Antigravity",
+            "Registra a memória local e os hooks de conversa no Antigravity.",
+            ("ai", "desktop", "configure-antigravity"), "preferences-plugin",
+            mutable=True, preview=("ai", "desktop", "status-antigravity"),
+        ), impact="Atualiza a integração ai-memory nos arquivos de MCP e hooks do Antigravity."),
+    ])
     actions.append(_a(
         "ai.codex-update", "IA & Dev", "Alinhar Codex CLI e serviço",
         "Atualiza Codex e seu serviço oficial. Reinício pode interromper tarefas ativas ou na fila.",

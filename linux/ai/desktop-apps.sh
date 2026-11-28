@@ -25,6 +25,10 @@ QWEN_ROOT="${PZ_QWEN_ROOT:-${XDG_DATA_HOME:-$HOME/.local/share}/phasezero/qwen-c
 QWEN_CACHE="${PZ_QWEN_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/phasezero/qwen-code-desktop}"
 QWEN_STATE="$QWEN_ROOT/state.json"
 QWEN_CONFIG_DIR="${CRAFT_CONFIG_DIR:-$HOME/.craft-agent}"
+ANTIGRAVITY_ROOT="${XDG_DATA_HOME:-$HOME/.local/share}/phasezero/antigravity"
+ANTIGRAVITY_BINARY="$ANTIGRAVITY_ROOT/current/app/antigravity"
+ANTIGRAVITY_LAUNCHER="$ANTIGRAVITY_ROOT/launch-antigravity"
+ANTIGRAVITY_ENTRY="$PZ_DESKTOP_ENTRIES_DIR/phasezero-antigravity.desktop"
 
 CLAUDE_VERSION=""
 CLAUDE_FILENAME=""
@@ -46,6 +50,12 @@ Actions:
   install-qwen           Install/update official Qwen Code Desktop AppImage
   update-qwen            Alias for install-qwen
   launch-qwen            Launch installed Qwen Code Desktop
+  plan-antigravity       Show official App archive, expected checksum and import path
+  verify-antigravity [archive]  Verify a manually downloaded Antigravity archive
+  install-antigravity [archive] Import the App and configure ai-memory
+  configure-antigravity  Configure ai-memory MCP and hooks for Antigravity
+  status-antigravity     Show installation and memory configuration (JSON)
+  launch-antigravity     Open Google Antigravity App
   codex-guard-once       Repair existing Codex update workspaces
   codex-guard-watch      Watch and repair new Codex update workspaces
   repair-codex           Rebuild failed Codex Desktop candidate
@@ -62,6 +72,141 @@ EOF
 bool_json() {
     "$@" >/dev/null 2>&1 && printf true || printf false
 }
+
+antigravity_archive() {
+    python3 "$PZ_ROOT/linux/ai/antigravity_archive.py" "$@"
+}
+
+antigravity_download_path() {
+    local downloads
+    downloads="$(xdg-user-dir DOWNLOAD 2>/dev/null || true)"
+    [ -n "$downloads" ] && [ "$downloads" != "$HOME" ] || downloads="$HOME/Downloads"
+    printf '%s/Antigravity.tar.gz\n' "$downloads"
+}
+
+plan_antigravity() {
+    local archive="${1:-$(antigravity_download_path)}" release size=null installed=false
+    release="$(antigravity_archive plan)" || return
+    [ ! -f "$archive" ] || size="$(stat -Lc %s -- "$archive")" || return
+    if [ -x "$ANTIGRAVITY_ROOT/$(jq -r .version <<< "$release")/app/antigravity" ]; then
+        installed=true
+    fi
+    jq --arg archive "$archive" --arg destination "$ANTIGRAVITY_ROOT" \
+        --argjson actualSize "$size" --argjson installed "$installed" '
+        . + {archive:$archive,destination:$destination,manualDownload:true,
+             archiveState:(if $actualSize == .sizeBytes then "available" elif $actualSize != null then "incomplete" else "missing" end)}
+        | .blockers = (if $installed or .archiveState == "available" then []
+            elif .archiveState == "incomplete" then ["O tamanho do arquivo difere do pacote oficial. Conclua o download ou selecione outro arquivo."]
+            else ["Baixe o pacote oficial ou selecione o arquivo já baixado."] end)
+        | .summary = (if $installed then "Revisar integração do Antigravity instalado."
+            else "Revisar instalação do Google Antigravity " + .version + "." end)
+        | .reasons = (if $installed then ["Preparar o atalho do Antigravity e a integração com ai-memory."]
+            else ["Conferir a integridade do arquivo e instalar o Google Antigravity para este usuário.",
+                  "Criar o atalho e configurar a integração com ai-memory."] end)
+        ' <<< "$release"
+}
+
+antigravity_external() {
+    pz_app_already_installed --name Antigravity --pacman antigravity --bin antigravity \
+        --appimage 'Antigravity*.AppImage' --desktop-exec Antigravity ||
+        pz_app_already_installed --bin Antigravity
+}
+
+configure_antigravity() {
+    bash "$PZ_ROOT/linux/ai/setup-memory.sh" wire-agent antigravity-cli antigravity-cli
+}
+
+write_antigravity_launcher() {
+    pz_write_managed_file "$ANTIGRAVITY_LAUNCHER" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+app="$(dirname -- "${BASH_SOURCE[0]}")/current/app/antigravity"
+# Chromium's SingletonSocket cannot fit in nested Fôlego job directories.
+export TMPDIR="${XDG_CACHE_HOME:-$HOME/.cache}/phasezero/antigravity-tmp"
+(umask 077; mkdir -p -- "$TMPDIR")
+exec "$app" "$@"
+EOF
+    chmod 0755 "$ANTIGRAVITY_LAUNCHER"
+}
+
+status_antigravity() {
+    local version="" external="" launcher=false package=null memory_available=false
+    local memory_origin="${AI_MEMORY_SERVER_URL:-http://127.0.0.1:49374}"
+    if [ -x "$ANTIGRAVITY_BINARY" ]; then
+        version="$(jq -r '.version // empty' "$ANTIGRAVITY_ROOT/current/release.json" 2>/dev/null || true)"
+    else
+        external="$(antigravity_external || true)"
+    fi
+    if [ -f "$ANTIGRAVITY_ENTRY" ] && [ -x "$ANTIGRAVITY_LAUNCHER" ]; then
+        launcher=true
+    fi
+    package="$(plan_antigravity 2>/dev/null || printf null)"
+    if command -v ai-memory >/dev/null 2>&1 || [ -x "$LOCAL_BIN/ai-memory" ]; then
+        memory_available=true
+    fi
+    jq -n --arg version "$version" --arg external "$external" \
+        --argjson installed "$(bool_json test -x "$ANTIGRAVITY_BINARY")" \
+        --argjson launcher "$launcher" --argjson package "$package" \
+        --argjson memoryAvailable "$memory_available" \
+        --argjson memoryReachable "$(bool_json curl -fsS --max-time 2 "${memory_origin%/}/healthz")" \
+        --argjson mcp "$(bool_json jq -e '.mcpServers["ai-memory"] | (.disabled != true) and (.serverUrl | type == "string")' "$HOME/.gemini/config/mcp_config.json")" \
+        --argjson hooks "$(bool_json jq -e '.["ai-memory"] | (.enabled != false) and ([.SessionStart,.PreInvocation,.PreToolUse,.PostToolUse,.Stop] | all(type == "array" and length > 0))' "$HOME/.gemini/config/hooks.json")" \
+        '{installed:$installed, version:($version | select(length>0) // null), launcher:$launcher, package:$package,
+          externalInstall:($external | select(length>0) // null),
+          memory:{available:$memoryAvailable, serverReachable:$memoryReachable, mcpConfigured:$mcp, hooksConfigured:$hooks}}'
+}
+
+install_antigravity() (
+    local archive="${1:-$(antigravity_download_path)}" plan version release_dir external
+    if [ "${1:-}" = "--dry-run" ] || [ "${PZ_DRY_RUN:-0}" = 1 ]; then
+        plan_antigravity
+        return
+    fi
+    if [ -e "$ANTIGRAVITY_ENTRY" ] || [ -L "$ANTIGRAVITY_ENTRY" ]; then
+        if [ -L "$ANTIGRAVITY_ENTRY" ] || ! grep -q '^X-PhaseZero-Managed=true$' "$ANTIGRAVITY_ENTRY"; then
+            pz_error "Atalho existente fora da gestão do PhaseZero: $ANTIGRAVITY_ENTRY"
+            return 1
+        fi
+    fi
+    if [ ! -x "$ANTIGRAVITY_BINARY" ] && external="$(antigravity_external)"; then
+        pz_info "Antigravity já instalado: $external"
+        configure_antigravity
+        return
+    fi
+    plan="$(antigravity_archive plan)" || return
+    version="$(jq -er .version <<< "$plan")" || return
+    release_dir="$ANTIGRAVITY_ROOT/$version"
+    if [ ! -x "$release_dir/app/antigravity" ] && [ ! -f "$archive" ]; then
+        plan_antigravity
+        pz_error "Baixe o pacote oficial manualmente e importe o arquivo: $archive"
+        return 2
+    fi
+    mkdir -p "$ANTIGRAVITY_ROOT"
+    exec 9>"$ANTIGRAVITY_ROOT/install.lock"
+    flock -n 9 || { pz_error "Importação do Antigravity em andamento"; return 1; }
+    if [ ! -x "$release_dir/app/antigravity" ]; then
+        antigravity_archive install "$archive" "$ANTIGRAVITY_ROOT" || return
+        pz_record_created antigravity "$release_dir"
+    fi
+    if ! jq -e --argjson plan "$plan" '. == $plan' "$release_dir/release.json" >/dev/null 2>&1; then
+        pz_error "Instalação existente sem registro de origem válido: $release_dir"
+        return 1
+    fi
+    if [ "$(readlink "$ANTIGRAVITY_ROOT/current" || true)" != "$version" ]; then
+        ln -sfnT -- "$version" "$ANTIGRAVITY_ROOT/current" || return
+    fi
+    write_antigravity_launcher
+    pz_desktop_write_entry "$ANTIGRAVITY_ENTRY" web.ai <<EOF
+[Desktop Entry]
+Type=Application
+Name=Google Antigravity
+Exec="$ANTIGRAVITY_LAUNCHER" %U
+Icon=applications-development
+Terminal=false
+Categories=Development;
+EOF
+    configure_antigravity
+)
 
 claude_arch() {
     case "$(uname -m)" in
@@ -1014,6 +1159,19 @@ main() {
         check-claude) check_claude ;;
         install-qwen|update-qwen) install_qwen ;;
         launch-qwen) shift; launch_qwen "$@" ;;
+        plan-antigravity) plan_antigravity "${2:-}" ;;
+        verify-antigravity) antigravity_archive verify "${2:-$(antigravity_download_path)}" ;;
+        install-antigravity) shift; install_antigravity "$@" ;;
+        configure-antigravity) configure_antigravity ;;
+        status-antigravity) status_antigravity ;;
+        launch-antigravity)
+            if [ ! -x "$ANTIGRAVITY_BINARY" ] || [ ! -x "$ANTIGRAVITY_LAUNCHER" ]; then
+                pz_error "Execute pz ai desktop install-antigravity para preparar o aplicativo e o atalho."
+                return 1
+            fi
+            shift
+            exec "$ANTIGRAVITY_LAUNCHER" "$@"
+            ;;
         codex-guard-once) codex_guard_once ;;
         codex-guard-watch) codex_guard_watch ;;
         repair-codex) repair_codex ;;

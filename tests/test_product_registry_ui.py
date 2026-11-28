@@ -1065,6 +1065,82 @@ def test_offline_ollama_uses_canonical_setup_as_confirmed_recovery(qapp):
         status_patcher.stop()
 
 
+def test_antigravity_journey_from_ai_dev_downloads_imports_and_opens(qapp):
+    from linux.ui_native.pages.antigravity import CONFIGURE_ID, INSTALL_ID, STATUS_ID
+
+    window, host_patcher, status_patcher = _window(qapp)
+    try:
+        window.show_category("IA & Dev")
+        home = window.registry.page_for("IA & Dev")
+        next(button for button in home.findChildren(QPushButton)
+             if button.text() == "Ver Antigravity").click()
+        page = window.registry.page_for("Aplicativos")
+        assert page.selected_app_id == "app.antigravity"
+        assert page._status_action_id == STATUS_ID
+        card = page.antigravity
+        assert not card.isHidden() and page._primary_button.isHidden()
+        assert not card.primary.isEnabled()
+
+        package = {
+            "version": "2.36.0", "sizeBytes": 213918294, "archiveState": "missing",
+            "archive": "/test/Downloads/Antigravity.tar.gz",
+            "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/test/linux-x64/Antigravity.tar.gz",
+        }
+        absent = {"hasStatus": True, "installationState": "absent", "package": package}
+        page._status_failed(STATUS_ID, "")
+        assert card.primary.text() == "Tentar novamente"
+        page._status_ready(STATUS_ID, "", absent)
+        with patch("linux.ui_native.pages.antigravity.QDesktopServices.openUrl", return_value=True) as open_url:
+            card.primary.click()
+        assert open_url.call_args.args[0].toString() == package["url"]
+        assert not card.choose.isHidden()
+        assert "Ao terminar o download" in card.detail.text()
+
+        issued = []
+        page.action_requested.disconnect()
+        page.action_requested.connect(issued.append)
+        card.choose.click()
+        assert issued[-1].id == INSTALL_ID
+        downloaded = {**absent, "package": {**package, "archiveState": "available"}}
+        page._status_ready(STATUS_ID, "", {**downloaded, "memory": {"available": False}})
+        assert card.primary.text() == "Preparar ai-memory"
+        page._status_ready(STATUS_ID, "", downloaded)
+        assert card.primary.text() == "Importar e instalar"
+        card.primary.click()
+        install = issued[-1]
+        assert install.id == INSTALL_ID and install.mutable
+        assert install.resolved_args(preview=True, values=page.parameter_defaults(install))[-1] == package["archive"]
+
+        installed = {
+            "hasStatus": True, "installationState": "present", "origin": "phasezero",
+            "version": "2.36.0", "launcher": True, "memory": {"available": True},
+        }
+        page._status_ready(STATUS_ID, "", installed)
+        card.primary.click()
+        assert issued[-1].id == CONFIGURE_ID
+
+        ready = {**installed, "memory": {
+            "available": True, "serverReachable": True, "mcpConfigured": True, "hooksConfigured": True,
+        }}
+        launches = []
+        page.desktop_entry_requested.disconnect()
+        page.desktop_entry_requested.connect(launches.append)
+        with patch.object(page, "_desktop_entry_for_product", return_value="/test/phasezero-antigravity.desktop"):
+            page._status_ready(STATUS_ID, "", ready)
+            assert card.primary.text() == "Abrir Antigravity"
+            assert "serviço acessível" in card.memory.text()
+            QTest.keyClick(card.primary, Qt.Key_Space)
+        assert launches == ["/test/phasezero-antigravity.desktop"]
+        assert "modo Local" in card.guide.text()
+
+        page.close_detail()
+        assert window.current_category == "IA & Dev"
+    finally:
+        window.close()
+        host_patcher.stop()
+        status_patcher.stop()
+
+
 def test_opencode_recovery_never_offers_unbound_9router_setup(qapp):
     window, host_patcher, status_patcher = _window(qapp)
     try:

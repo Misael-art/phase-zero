@@ -616,7 +616,9 @@ class MainWindow(QMainWindow):
         name_getter = getattr(page, "product_name", None)
         name = name_getter(app_id) if callable(name_getter) else app_id
         self.page_title.setText(name)
-        self.page_subtitle.setText(f"{app_id} · detalhe do produto")
+        self.page_subtitle.setText(
+            "Aplicativo desktop de IA do Google" if app_id == "app.antigravity" else f"{app_id} · detalhe do produto"
+        )
         self.breadcrumb.set_path("Aplicativos", name)
         self.global_state.setText(f"Produto: {name}")
 

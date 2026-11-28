@@ -109,6 +109,32 @@ grep -q PHASEZERO_PKGEXT_COMPAT "$TMP/workspaces/candidate/builder/scripts/build
 help="$("$ROOT/linux/pz" help)"
 grep -q 'pz ai desktop install-claude' <<< "$help" || fail "CLI help integration"
 grep -q 'pz ai desktop install-qwen' <<< "$help" || fail "Qwen CLI help integration"
+antigravity_plan="$(HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/config" XDG_DATA_HOME="$TMP/data" \
+    "$ROOT/linux/pz" ai setup antigravity --dry-run)"
+jq -e '.manualDownload and (.url | startswith("https://storage.googleapis.com/antigravity-public/")) and (.sizeBytes > 70000000)' \
+    <<< "$antigravity_plan" >/dev/null || fail "Antigravity manual import plan"
+[ ! -e "$TMP/data/phasezero/antigravity" ] || fail "Antigravity plan wrote runtime files"
+
+antigravity_release="$TMP/data/phasezero/antigravity/$(jq -er .version <<< "$antigravity_plan")"
+mkdir -p "$antigravity_release/app" "$TMP/antigravity-stubs"
+jq '{version,url,sizeBytes,crc32c}' <<< "$antigravity_plan" > "$antigravity_release/release.json"
+cat > "$antigravity_release/app/antigravity" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$TMPDIR"
+EOF
+cat > "$TMP/antigravity-stubs/ai-memory" <<'EOF'
+#!/usr/bin/env bash
+case "$1" in install-mcp|install-hooks) exit 0 ;; *) exit 1 ;; esac
+EOF
+chmod +x "$antigravity_release/app/antigravity" "$TMP/antigravity-stubs/ai-memory"
+HOME="$TMP/home" XDG_DATA_HOME="$TMP/data" XDG_STATE_HOME="$TMP/state" \
+    PATH="$TMP/antigravity-stubs:$PATH" "$SCRIPT" install-antigravity >/dev/null
+antigravity_temp="$(HOME="$TMP/home" XDG_DATA_HOME="$TMP/data" XDG_CACHE_HOME="$TMP/cache" \
+    TMPDIR="$TMP/long-folego-temporary-directory" "$SCRIPT" launch-antigravity)"
+[ "$antigravity_temp" = "$TMP/cache/phasezero/antigravity-tmp" ] || fail "Antigravity socket directory"
+grep -Fq 'launch-antigravity" %U' "$TMP/data/applications/phasezero-antigravity.desktop" ||
+    fail "Antigravity desktop entry did not use the launcher"
+
 grep -q 'setup-desktop-apps.sh' "$ROOT/profiles/dev-ai.json" || fail "dev-ai profile integration"
 grep -q 'install-qwen' "$ROOT/linux/ai/setup-desktop-apps.sh" || fail "Qwen setup integration"
 

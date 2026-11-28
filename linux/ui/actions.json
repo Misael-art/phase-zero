@@ -4158,6 +4158,17 @@
       "input_label": ""
     },
     {
+      "name": "ai.desktop.antigravity.status",
+      "label": "Status Google Antigravity",
+      "command": "linux/pz ai product-status antigravity",
+      "mutable": false,
+      "require_plan": false,
+      "module": "IA & Dev",
+      "elevated": false,
+      "input_kind": "",
+      "input_label": ""
+    },
+    {
       "name": "ai.codex-status",
       "label": "Status Codex CLI e serviço",
       "command": "linux/pz ai codex status",
@@ -4167,6 +4178,30 @@
       "elevated": false,
       "input_kind": "",
       "input_label": ""
+    },
+    {
+      "name": "ai.desktop.antigravity.install",
+      "label": "Instalar Google Antigravity",
+      "command": "linux/pz ai desktop install-antigravity {input}",
+      "mutable": true,
+      "require_plan": true,
+      "module": "IA & Dev",
+      "elevated": false,
+      "input_kind": "file",
+      "input_label": "Pacote do Antigravity",
+      "plan_command": "linux/pz ai desktop plan-antigravity {input}"
+    },
+    {
+      "name": "ai.desktop.antigravity.configure",
+      "label": "Configurar ai-memory no Antigravity",
+      "command": "linux/pz ai desktop configure-antigravity",
+      "mutable": true,
+      "require_plan": true,
+      "module": "IA & Dev",
+      "elevated": false,
+      "input_kind": "",
+      "input_label": "",
+      "plan_command": "linux/pz ai desktop status-antigravity"
     },
     {
       "name": "ai.codex-update",

@@ -13,6 +13,8 @@ from PySide6.QtWidgets import (
 from ..command_runner import CommandRunner
 from ..models import ActionSpec
 from ..widgets import SectionHeader, themed_icon
+from .antigravity import CONFIGURE_ID as ANTIGRAVITY_CONFIGURE_ID, INSTALL_ID as ANTIGRAVITY_INSTALL_ID
+from .antigravity import STATUS_ID as ANTIGRAVITY_STATUS_ID
 from .base import BasePage
 from .memory import MemoryCard, STATUS_ID as MEMORY_STATUS_ID
 from .economy import EconomyCard, STATUS_ID as ECONOMY_STATUS_ID
@@ -43,6 +45,8 @@ _PRIMARY_IDS = {
     "ai.desktop.updates.off",
     "ai.codex-update",
     "ai.desktop.codex.apply",
+    ANTIGRAVITY_STATUS_ID,
+    ANTIGRAVITY_CONFIGURE_ID,
     "ai.mcp-sync",
     "ai.compat",
     "ai.memory",
@@ -179,6 +183,11 @@ class AiDevPage(BasePage):
         layout.addWidget(self._build_hero())
         self.overview = AiOverview(self)
         layout.addWidget(self.overview)
+        if ANTIGRAVITY_INSTALL_ID in self.by_id:
+            layout.addWidget(self._agent_card(
+                "Google Antigravity", "Aplicativo do Google com memória local", "antigravity",
+                ANTIGRAVITY_INSTALL_ID, "Ver Antigravity", "", "",
+            ))
         layout.addWidget(self._build_quota_card())
         cards = QGridLayout()
         cards.setContentsMargins(0, 0, 0, 0)
@@ -1077,6 +1086,21 @@ class AiDevPage(BasePage):
             self._status_labels: dict[str, QLabel] = {}
         self._status_labels[key] = label
 
+    def _on_antigravity_status(self, payload: object) -> None:
+        label = getattr(self, "_status_labels", {}).get("antigravity")
+        if label is None:
+            return
+        if not isinstance(payload, dict) or payload.get("hasStatus") is not True:
+            label.setText("Estado indisponível · abra o aplicativo no catálogo para tentar de novo")
+        elif payload.get("installationState") == "absent":
+            label.setText("Instalação pendente · baixe o pacote oficial e importe pelo PhaseZero")
+        elif payload.get("installationState") == "present":
+            memory = payload.get("memory") if isinstance(payload.get("memory"), dict) else {}
+            ready = memory.get("mcpConfigured") is True and memory.get("hooksConfigured") is True
+            label.setText("Instalado · ai-memory configurado" if ready else "Instalado · ai-memory pendente")
+        else:
+            label.setText("Instalação ainda não verificada")
+
     def _action_button(self, action_id: str, label: str, *, primary: bool, direct: bool = False) -> QPushButton | None:
         action = self.by_id.get(action_id)
         if action is None:
@@ -1102,6 +1126,9 @@ class AiDevPage(BasePage):
         self._set_state("info")
         self.status_loader.fetch_action(action)
         self.status_loader.fetch("private.bonsai.status", ["ai", "claude", "bonsai-status"])
+        antigravity = self.by_id.get(ANTIGRAVITY_STATUS_ID)
+        if antigravity is not None:
+            self.status_loader.fetch_action(antigravity)
         self._fetch_quota()
         self._fetch_harness()
         self.memory_card.fetch()
@@ -1119,6 +1146,9 @@ class AiDevPage(BasePage):
 
     def _on_status_ready(self, action_id: str, _stdout: str, parsed: object) -> None:
         self.overview.update_status(action_id, parsed)
+        if action_id == ANTIGRAVITY_STATUS_ID:
+            self._on_antigravity_status(parsed)
+            return
         if action_id == ECONOMY_STATUS_ID:
             self.economy_card.update_status(parsed) if isinstance(parsed, dict) else self.economy_card.failed()
             return
@@ -1269,6 +1299,9 @@ class AiDevPage(BasePage):
 
     def _on_status_failed(self, action_id: str, message: str) -> None:
         self.overview.update_status(action_id, None)
+        if action_id == ANTIGRAVITY_STATUS_ID:
+            self._on_antigravity_status(None)
+            return
         if action_id == ECONOMY_STATUS_ID:
             self.economy_card.failed()
             return
