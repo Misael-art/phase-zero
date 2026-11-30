@@ -158,6 +158,8 @@ CONNECTOR_CHECK_TIMEOUT = 30
 # A shortcut click has no terminal: keep the tunnel up while the operator
 # activates the connector in ChatGPT, then roll back as `tools enable` does.
 SHORTCUT_CONNECTOR_WAIT_SECONDS = 300
+# The keyring prompt waits for the person; give up and explain after this.
+KEY_UNLOCK_WAIT_SECONDS = 120
 
 
 def version_tuple(value: str) -> tuple[int, ...]:
@@ -268,8 +270,21 @@ WEB_OPT_IN = frozenset({"experimental", "unofficial", "unsigned",
 NOTIFY_TITLE = "ChatGPT Web no Codex"
 SMOKE_TOKEN = "PONG"
 # Local shortcuts (menu + desktop). Never listed in the public catalog.
-SHORTCUT_ENTRIES = {"web": "phasezero-chatgpt-web.desktop",
-                    "tools": "phasezero-chatgpt-web-tools.desktop"}
+# One "Codex Web" entry opens the chosen mode (Full by default). The former
+# separate "with tools" entry duplicated it and is removed when found.
+SHORTCUT_ENTRIES = {"web": "phasezero-chatgpt-web.desktop"}
+LEGACY_SHORTCUT_ENTRIES = {"tools": "phasezero-chatgpt-web-tools.desktop"}
+# Own window class: without it KDE groups the Web window under the normal
+# Codex Desktop (same /usr/bin/chatgpt binary) in the task manager.
+WINDOW_CLASS = "phasezero-codex-web"
+SHORTCUT_ICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
+    '<rect x="2" y="2" width="60" height="60" rx="14" fill="#f97316"/>'
+    '<path d="M16 22l10 10-10 10" fill="none" stroke="#fff" stroke-width="5" '
+    'stroke-linecap="round" stroke-linejoin="round"/>'
+    '<circle cx="44" cy="38" r="10" fill="none" stroke="#fff" stroke-width="4"/>'
+    '<path d="M34 38h20M44 28c-4 3-4 17 0 20M44 28c4 3 4 17 0 20" fill="none" '
+    'stroke="#fff" stroke-width="2.5"/></svg>\n')
 WEB_MODEL_PREFIX = "chatgpt-web/"
 # Consented, read-only summary of one repository's history. File contents never
 # leave by default: only branch, commit subjects, changed paths and line counts.
@@ -602,6 +617,13 @@ def atomic_write(path: Path, data: bytes, mode: int = 0o600) -> None:
             os.fsync(handle.fileno())
         os.chmod(temp, mode)
         os.replace(temp, path)
+        # Persist the rename too: a power cut must leave the old or the new file.
+        if hasattr(os, "O_DIRECTORY"):
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
     except BaseException:
         try:
             os.unlink(temp)
@@ -1108,6 +1130,10 @@ class Paths:
         self.shortcut_entries = (SHORTCUT_ENTRIES if not instance else
                                  {mode: f"phasezero-chatgpt-web-{instance}-{mode}.desktop"
                                   for mode in SHORTCUT_ENTRIES})
+        self.legacy_shortcut_entries = (LEGACY_SHORTCUT_ENTRIES if not instance else
+                                        {mode: f"phasezero-chatgpt-web-{instance}-{mode}.desktop"
+                                         for mode in LEGACY_SHORTCUT_ENTRIES})
+        self.window_class = WINDOW_CLASS if not instance else f"phasezero-codex-{instance}-web"
         self.home = home
         expected_root = (data / "phasezero/codex" / instance / "web"
                          if instance else data / "phasezero/chatgpt-web")
@@ -1149,6 +1175,7 @@ class Paths:
         self.autostart_target = self.autostart_bin / "chatgpt-web-autostart.target"
         self.open_wrapper = self.autostart_bin / "chatgpt-web-open.sh"
         self.open_target = self.autostart_bin / "chatgpt-web-open.target"
+        self.shortcut_icon = self.autostart_bin / "codex-web.svg"
         self.applications = data / "applications"
         self.user_dirs = config / "user-dirs.dirs"
         self.default_profile = self.root / "unmanaged-profile" if instance else home / UPSTREAM_DEFAULT_PROFILE
@@ -1718,6 +1745,7 @@ class Bridge:
                 "quarantinedAutostart": str(quarantined) if quarantined else None,
                 "autostartSettingTurnedOff": settings,
                 "managerRefreshed": self.refresh_managed_entrypoint(),
+                "configRestored": self.recover_truncated_configs(),
                 "loginEntryRestored": self.restore_autostart(),
                 "shortcutsRestored": self.restore_shortcuts(),
                 "liveCodexRouteTouched": self.live_route_touched(),
@@ -2799,6 +2827,9 @@ class Bridge:
             steps.append({"step": step, "detail": detail})
             report(step, detail)
 
+        if restored := self.recover_truncated_configs():
+            done("configuração", f"arquivo do perfil vazio ou ilegível restaurado de {Path(restored).name}")
+
         if self.isolation()["ok"]:
             done("isolamento", "nenhum launcher fora do isolamento, sem autostart upstream")
         else:
@@ -3233,12 +3264,11 @@ class Bridge:
 
     def shortcut_entry_text(self, mode: str) -> str:
         name, comment = {
-            "web": ("ChatGPT Web no Codex",
-                    "Codex Desktop em janela separada com os modelos ChatGPT Web. "
-                    "Sandbox conforme preferência deste perfil."),
-            "tools": ("ChatGPT Web no Codex — com ferramentas (experimental)",
-                      "Usa o conector pelo túnel; abre só com `tools enable` concluído. "
-                      "Sandbox conforme `pz ai chatgpt-web sandbox`."),
+            "web": ("Codex Web",
+                    "Codex com o modelo do ChatGPT Web e as ferramentas do host pelo túnel "
+                    "(Full), em perfil separado. O Codex Desktop padrão não é alterado."),
+            "tools": ("Codex Web — com ferramentas",
+                      "Abre o Codex Web no modo com ferramentas pelo túnel."),
         }[mode]
         if self.paths.instance:
             name += " · " + self.paths.instance
@@ -3247,10 +3277,11 @@ class Bridge:
                 f"Name={name}\n"
                 f"Comment={comment}\n"
                 f'Exec="{self.paths.open_wrapper}" {mode}\n'
-                "Icon=codex-desktop\n"
+                f"Icon={self.paths.shortcut_icon}\n"
                 "Terminal=false\n"
                 "Categories=Development;\n"
                 "StartupNotify=false\n"
+                f"StartupWMClass={self.paths.window_class}\n"
                 "X-PhaseZero-Managed=chatgpt-web\n")
 
     def shortcut_files(self, desktop_copy: bool) -> list[tuple[Path, str]]:
@@ -3286,6 +3317,7 @@ class Bridge:
         state = ("off" if not record and not present
                  else "installed" if record and all(intact(*item) for item in expected)
                  and len(present) == len(expected) and self.paths.open_wrapper.is_file()
+                 and self.paths.shortcut_icon.is_file()
                  and self.entrypoint_ready(self.paths.open_target)
                  else "inconsistent")
         manager = self.manager_status() if state != "off" else None
@@ -3319,6 +3351,7 @@ class Bridge:
             "pz ai chatgpt-web shortcuts install",
             'shortcuts run --mode "${1:-web}"').encode(), 0o755)
         atomic_write(self.paths.open_target, self.autostart_target_text().encode(), 0o600)
+        atomic_write(self.paths.shortcut_icon, SHORTCUT_ICON_SVG.encode(), 0o644)
         self.paths.applications.mkdir(parents=True, exist_ok=True)
         for path, mode in self.shortcut_files(desktop_copy):
             # Executable: KDE refuses to launch a desktop icon it does not trust.
@@ -3375,11 +3408,28 @@ class Bridge:
                 continue
             if ours or state.get("shortcuts"):
                 path.unlink(missing_ok=True)
+        self.remove_legacy_shortcuts()
         self.paths.open_wrapper.unlink(missing_ok=True)
         self.paths.open_target.unlink(missing_ok=True)
         state.pop("shortcuts", None)
         self.save_state(state)
         return self.shortcuts_status()
+
+    def remove_legacy_shortcuts(self) -> list[str]:
+        """Drop entries an older manager installed; only files it marked as its own."""
+        removed = []
+        for folder in (self.paths.applications, self.user_desktop_dir()):
+            for name in self.paths.legacy_shortcut_entries.values():
+                path = folder / name
+                try:
+                    ours = (not path.is_symlink()
+                            and "X-PhaseZero-Managed=chatgpt-web" in path.read_text(encoding="utf-8"))
+                except OSError:
+                    continue
+                if ours:
+                    path.unlink()
+                    removed.append(str(path))
+        return removed
 
     def shortcuts_remove_by_user(self) -> dict[str, Any]:
         """`shortcuts remove`: also stops setup and repair from bringing them back."""
@@ -3752,8 +3802,21 @@ class Bridge:
     def key_stage_unchecked(self, state: dict[str, Any], *, target: Path | None = None) -> str:
         directory = self.tunnel_runtime_dir()
         module = load_sibling("secret_store")
+        store, reference = self.secret_store(), state["runtimeKey"]["ref"]
         try:
-            secret = self.secret_store().lookup(state["runtimeKey"]["ref"])
+            secret = store.lookup(reference)
+            # A locked collection answers like a missing key; tell them apart.
+            if not secret and getattr(store, "is_locked", None) and store.is_locked(reference):
+                self.runner.notify(NOTIFY_TITLE + " — cofre bloqueado",
+                                   "Digite a senha do chaveiro na janela do sistema para liberar "
+                                   "a chave do túnel. O PhaseZero não vê essa senha.")
+                if store.unlock(reference, KEY_UNLOCK_WAIT_SECONDS):
+                    secret = store.lookup(reference)
+                if not secret:
+                    raise BridgeError(
+                        "cofre do sistema bloqueado: a chave está guardada, mas o chaveiro não foi "
+                        "desbloqueado. Digite a senha do chaveiro na janela do sistema e tente de "
+                        "novo.", "key-locked")
         except module.SecretStoreUnavailable as error:
             raise BridgeError(f"cofre do sistema indisponível: {error}", "secret-store") from None
         if not secret:
@@ -3963,14 +4026,76 @@ class Bridge:
         atomic_write(folder / "missing.json", json.dumps(missing).encode())
         return folder
 
-    def _restore_configs(self, folder: Path) -> None:
+    def _restore_configs(self, folder: Path, restart: bool = True) -> None:
         missing = json.loads((folder / "missing.json").read_bytes())
         for name, target in self._full_setup_files().items():
             if (folder / name).is_file():
                 atomic_write(target, (folder / name).read_bytes())
             elif name in missing:
                 target.unlink(missing_ok=True)
-        self.restart_launcher()
+        if restart:
+            self.restart_launcher()
+
+    @staticmethod
+    def _config_bytes_valid(name: str, data: bytes) -> bool:
+        if not data.strip():
+            return False
+        try:
+            if name.endswith(".toml"):
+                tomllib.loads(data.decode("utf-8"))
+                return True
+            return isinstance(json.loads(data), dict)
+        except (UnicodeDecodeError, ValueError, tomllib.TOMLDecodeError):
+            return False
+
+    def recover_truncated_configs(self) -> str | None:
+        """Restore integration files an interrupted rewrite left empty or unreadable.
+
+        A power cut while upstream rewrote config.toml left it with 0 bytes;
+        upstream then refused every setup ("openai_base_url changed after
+        setup"). Pick the newest snapshot whose files all parse, keep the broken
+        copies as evidence and restore. Returns the snapshot used.
+        """
+        files = self._full_setup_files()
+        journal = self._read_json(files["integration-journal.json"]) or {}
+        broken = {}
+        for name, path in files.items():
+            try:
+                data = path.read_bytes() if path.is_file() else None
+            except OSError:
+                data = b""
+            if data is None or self._config_bytes_valid(name, data):
+                continue
+            if name == "codex-config.toml" and not data.strip() and journal.get("active") is not True:
+                continue  # nothing was installed yet: an empty profile config is legitimate
+            broken[name] = data
+        if not broken:
+            return None
+        snapshots = []
+        for receipt in self.paths.journal.glob("*/missing.json"):
+            try:
+                snapshots.append((receipt.stat().st_mtime, receipt.parent,
+                                  json.loads(receipt.read_bytes())))
+            except (OSError, ValueError):
+                continue
+        for _, folder, missing in sorted(snapshots, key=lambda item: item[0], reverse=True):
+            usable = True
+            for name in files:
+                saved = folder / name
+                if saved.is_file():
+                    usable = usable and self._config_bytes_valid(name, saved.read_bytes())
+                elif name not in missing:
+                    usable = False
+            if not usable:
+                continue
+            stamp = self.clock().strftime("%Y%m%dT%H%M%SZ")
+            evidence = private_dir(self.paths.journal / f"truncated-{stamp}")
+            for name, data in broken.items():
+                atomic_write(evidence / name, data)
+            self._restore_configs(folder, restart=False)
+            return str(folder)
+        raise BridgeError("configuração do perfil vazia ou ilegível e sem snapshot íntegro para "
+                          "restaurar; rode `pz ai chatgpt-web route verify`", "config-truncated")
 
     def tools_enable(self, tunnel_id: str | None = None, *, connector_wait: int = 0,
                      connector_name_suffix: str | None = None) -> dict[str, Any]:
@@ -3979,6 +4104,7 @@ class Bridge:
         Preserve the profile's sandbox and keep both runtime key files on tmpfs.
         """
         self.refresh_managed_entrypoint()
+        self.recover_truncated_configs()  # upstream refuses to reconfigure over an emptied file
         state = self.load_state()
         self.require_tools_ready(state, need_broker=False)
         if not full_runtime_supported():
@@ -4396,8 +4522,7 @@ class Bridge:
                             "guidance": ["Janela existente deste perfil trazida para frente."]}
                 raise BridgeError("Janela Web deste perfil já aberta ou porta ocupada; selecione sua janela.", "desktop-open")
             command = [launcher, "--new-instance"]
-        if self.paths.instance:
-            command.append(f"--class=phasezero-codex-{self.paths.instance}-web")
+        command.append(f"--class={self.paths.window_class}")
         pid = self.runner.spawn(command, env)
         signed_in = self.codex_signed_in()
         labels = self.visible_web_models()

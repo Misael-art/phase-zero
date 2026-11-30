@@ -467,7 +467,8 @@ def test_desktop_opens_separate_instance_on_dedicated_profile_and_guides_login(h
     result = bridge.desktop()
 
     args, env = runner.spawned[0]
-    assert args == ["/usr/bin/codex-desktop", "--new-instance"]
+    # Own window class: KDE must not group it with the normal Codex Desktop.
+    assert args == ["/usr/bin/codex-desktop", "--new-instance", "--class=phasezero-codex-web"]
     assert env["CODEX_HOME"] == str(bridge.paths.codex_home) != str(home / ".codex")
     assert env["CODEX_MULTI_LAUNCH"] == "1"
     title, body, critical = runner.notifications[0]
@@ -508,7 +509,8 @@ def test_official_desktop_uses_only_dedicated_web_storage(host, monkeypatch):
 
     args, env = runner.spawned[0]
     base = bridge.paths.root / "desktop"
-    assert args == ["/usr/bin/chatgpt", f"--user-data-dir={base / 'electron'}"]
+    assert args == ["/usr/bin/chatgpt", f"--user-data-dir={base / 'electron'}",
+                    "--class=phasezero-codex-web"]
     assert env["CODEX_HOME"] == str(bridge.paths.codex_home)
     assert env["CODEX_ELECTRON_USER_DATA_PATH"] == str(base / "electron")
     assert env["XDG_CONFIG_HOME"] == str(base / "config")
@@ -1129,7 +1131,7 @@ def test_shortcuts_land_in_menu_and_localised_desktop_on_a_stable_path(host, mon
     assert bridge.paths.manager_windows_secret_store.is_file()
     menu = home / ".local/share/applications"
     desk = home / "Área de trabalho"
-    names = {"phasezero-chatgpt-web.desktop": "web", "phasezero-chatgpt-web-tools.desktop": "tools"}
+    names = {"phasezero-chatgpt-web.desktop": "web"}
     for name, mode in names.items():
         for folder in (menu, desk):
             entry = (folder / name).read_text()
@@ -1137,7 +1139,11 @@ def test_shortcuts_land_in_menu_and_localised_desktop_on_a_stable_path(host, mon
             assert str(Path(bridge_module.__file__).resolve()) not in entry
             assert "NoDisplay" not in entry and "codex-web-gpt-launcher" not in entry
         assert os.access(desk / name, os.X_OK)  # KDE only launches trusted desktop icons
-    assert "experimental" in (menu / "phasezero-chatgpt-web-tools.desktop").read_text()
+    entry = (menu / "phasezero-chatgpt-web.desktop").read_text()
+    assert "Name=Codex Web\n" in entry  # tells it apart from the normal Codex Desktop
+    assert f"Icon={bridge.paths.shortcut_icon}\n" in entry and bridge.paths.shortcut_icon.is_file()
+    assert "StartupWMClass=phasezero-codex-web\n" in entry
+    assert not (menu / "phasezero-chatgpt-web-tools.desktop").exists()
     assert str(bridge.paths.open_wrapper).startswith(str(bridge.paths.root / "bin"))
     # The user's own Codex stays exactly as it was.
     assert native.read_text() == "[Desktop Entry]\nExec=/usr/bin/codex-desktop %u\n"
@@ -1238,6 +1244,94 @@ def test_state_schema_fences_older_managers_and_refuses_newer_states(host):
         with pytest.raises(BridgeError) as unknown:
             bridge.load_state()
         assert unknown.value.code == "state-corrupt"
+
+
+def test_reinstall_drops_the_duplicate_tools_entry_an_older_manager_left(host, monkeypatch):
+    bridge, runner, home = installed_shortcuts(host, monkeypatch)
+    menu, desk = home / ".local/share/applications", home / "Área de trabalho"
+    menu.mkdir(parents=True, exist_ok=True)
+    old = '[Desktop Entry]\nName=ChatGPT Web no Codex — com ferramentas\nX-PhaseZero-Managed=chatgpt-web\n'
+    for folder in (menu, desk):
+        (folder / "phasezero-chatgpt-web-tools.desktop").write_text(old)
+    foreign = menu / "phasezero-chatgpt-web-tools.desktop"
+    bridge.shortcuts_install()
+    assert not (menu / "phasezero-chatgpt-web-tools.desktop").exists()
+    assert not (desk / "phasezero-chatgpt-web-tools.desktop").exists()
+    foreign.write_text("[Desktop Entry]\nName=Someone else\n")
+    bridge.shortcuts_install()
+    assert foreign.read_text() == "[Desktop Entry]\nName=Someone else\n"  # not ours: kept
+
+
+def test_locked_keyring_is_reported_and_unlocked_instead_of_called_missing(host, monkeypatch):
+    bridge, runner, _ = ready_host(host, monkeypatch)
+    tools_gate_met(bridge)
+    vault = bridge._secret_store
+    hidden = dict(vault.items)
+    vault.items.clear()  # a locked collection answers lookups with nothing
+    unlocked = {"value": False}
+
+    def is_locked(reference):
+        return not unlocked["value"]
+
+    def unlock(reference, timeout):
+        assert timeout == bridge_module.KEY_UNLOCK_WAIT_SECONDS
+        return False  # prompt dismissed
+
+    vault.is_locked, vault.unlock = is_locked, unlock
+    with pytest.raises(BridgeError) as error:
+        bridge.key_stage_unchecked(bridge.load_state(), target=bridge.paths.root / "k")
+    assert error.value.code == "key-locked" and "bloqueado" in str(error.value)
+    assert "cofre bloqueado" in runner.notifications[-1][0]
+
+    def unlock_ok(reference, timeout):
+        unlocked["value"] = True
+        vault.items.update(hidden)
+        return True
+
+    vault.unlock = unlock_ok
+    staged = bridge.key_stage_unchecked(bridge.load_state(), target=bridge.paths.root / "k")
+    assert Path(staged).read_text() == "sk-test-runtime-key-material"
+
+    vault.items.clear()
+    vault.is_locked = lambda reference: False  # really gone: still the old message
+    with pytest.raises(BridgeError) as missing:
+        bridge.key_stage_unchecked(bridge.load_state(), target=bridge.paths.root / "k")
+    assert missing.value.code == "key-missing"
+
+
+def test_emptied_profile_config_is_restored_from_the_newest_intact_snapshot(host, monkeypatch):
+    bridge, runner, _ = ready_host(host, monkeypatch)
+    files = bridge._full_setup_files()
+    files["integration-journal.json"].parent.mkdir(parents=True, exist_ok=True)
+    files["integration-journal.json"].write_text('{"active": true}')
+    good = files["codex-config.toml"].read_bytes()
+    assert bridge.recover_truncated_configs() is None  # intact: nothing to do
+    intact = bridge._snapshot_configs("tools-enable")
+    files["codex-config.toml"].write_bytes(b"")  # power cut during upstream rewrite
+    later = bridge._snapshot_configs("tools-enable")  # taken after the damage: unusable
+    os.utime(later / "missing.json", (2_000_000_000, 2_000_000_000))
+
+    used = bridge.recover_truncated_configs()
+
+    assert Path(used) == intact
+    assert files["codex-config.toml"].read_bytes() == good
+    evidence = list(bridge.paths.journal.glob("truncated-*/codex-config.toml"))
+    assert len(evidence) == 1 and evidence[0].read_bytes() == b""
+
+    files["core-config.json"].write_text("{")
+    for folder in bridge.paths.journal.glob("*/missing.json"):
+        (folder.parent / "core-config.json").write_text("")
+    with pytest.raises(BridgeError) as error:
+        bridge.recover_truncated_configs()
+    assert error.value.code == "config-truncated"
+
+
+def test_empty_profile_config_before_any_install_is_left_alone(host):
+    bridge, runner, _ = host
+    files = bridge._full_setup_files()
+    files["codex-config.toml"].parent.mkdir(parents=True, exist_ok=True)
+    files["codex-config.toml"].write_bytes(b"")
+    assert bridge.recover_truncated_configs() is None
 
 
 def test_shortcuts_can_skip_the_desktop_copy_and_leave_on_opt_out(host, monkeypatch):
