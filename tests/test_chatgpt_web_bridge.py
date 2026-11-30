@@ -1684,6 +1684,72 @@ def test_tools_enable_switches_to_full_and_rolls_back_on_failure(host, monkeypat
     assert not (bridge.paths.runtime / "runtime-key").exists()
 
 
+def test_tunnel_and_connector_name_given_once_survive_a_failed_activation(host, monkeypatch):
+    bridge, runner, _ = ready_host(host, monkeypatch)
+    tools_gate_met(bridge)
+    runner.unit_active = False  # launcher down: activation stops before any reconfiguration
+    tunnel = "tunnel_" + "e" * 32
+    with pytest.raises(BridgeError) as error:
+        bridge.tools_enable(tunnel, connector_name_suffix="Web Full Deck")
+    assert error.value.code == "launcher-inactive"
+    state = bridge.load_state()
+    assert state["tunnelId"] == tunnel and state["connectorNameSuffix"] == "Web Full Deck"
+
+    runner.unit_active = True
+    monkeypatch.setattr(bridge, "session_present", lambda profile: True)
+    seen: list[list[str]] = []
+    monkeypatch.setattr(bridge, "_reconfigure_upstream",
+                        lambda args: seen.append(args) or (1, "", "upstream failed"))
+    with pytest.raises(BridgeError):
+        bridge.tools_enable()  # a click passes neither value
+    assert seen[0][:3] == ["--full", "--tunnel-id", tunnel]
+    assert seen[0][-2:] == ["--connector-name-suffix", "Web Full Deck"]
+
+
+def test_tools_shortcut_connects_full_instead_of_asking_for_a_command(host, monkeypatch):
+    bridge, runner, _ = installed_shortcuts(host, monkeypatch)  # launcher is browser-only
+    tools_gate_met(bridge)
+    bridge.shortcuts_install(desktop_copy=False)
+    calls: list[object] = []
+    connected = {"value": False}
+    monkeypatch.setattr(bridge, "full_connected", lambda: connected["value"])
+
+    def enable(tunnel_id=None, *, connector_wait=0, connector_name_suffix=None):
+        calls.append(("enable", connector_wait))
+        connected["value"] = True
+        return {"enabled": True}
+
+    monkeypatch.setattr(bridge, "tools_enable", enable)
+    monkeypatch.setattr(bridge, "desktop", lambda mode: calls.append(("desktop", mode))
+                        or {"desktop": "started"})
+
+    assert bridge.shortcut_run("tools") == {"desktop": "started"}
+    assert calls == [("enable", bridge_module.SHORTCUT_CONNECTOR_WAIT_SECONDS),
+                     ("desktop", "tools")]
+    title, body, critical = runner.notifications[-1]
+    assert "ligando ferramentas" in title and critical is False
+    assert "ative o conector" in body
+
+    calls.clear()
+    assert bridge.shortcut_run("tools") == {"desktop": "started"}
+    assert calls == [("desktop", "tools")]  # already connected: just opens
+
+    def timeout(tunnel_id=None, *, connector_wait=0, connector_name_suffix=None):
+        raise BridgeError("ferramentas não ativadas (o conector não ficou pronto no prazo); "
+                          "modo Web restaurado", "tools-enable-failed")
+
+    connected["value"] = False
+    monkeypatch.setattr(bridge, "tools_enable", timeout)
+    calls.clear()
+    with pytest.raises(BridgeError):
+        bridge.shortcut_run("tools")
+    title, body, critical = runner.notifications[-1]
+    assert critical is True and "não abriu" in title
+    assert "O Full não conectou" in body and "tools check" in body
+    assert "Rode: pz ai chatgpt-web setup" not in body
+    assert calls == []  # no window without Full
+
+
 def test_upstream_full_setup_mounts_secrets_in_ram_and_refuses_existing_disk_copy(host, monkeypatch):
     bridge, runner, _ = ready_host(host, monkeypatch)
     secrets = bridge.paths.core_home / "secrets"

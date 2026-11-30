@@ -155,6 +155,9 @@ PIN_OVERRIDE_FILE = "pin.json"
 RELEASE_VERSION = re.compile(r"v?(\d+)\.(\d+)\.(\d+)")
 TUNNEL_READY_WAIT_SECONDS = 120
 CONNECTOR_CHECK_TIMEOUT = 30
+# A shortcut click has no terminal: keep the tunnel up while the operator
+# activates the connector in ChatGPT, then roll back as `tools enable` does.
+SHORTCUT_CONNECTOR_WAIT_SECONDS = 300
 
 
 def version_tuple(value: str) -> tuple[int, ...]:
@@ -3386,6 +3389,13 @@ class Bridge:
         self.save_state(state)
         return result
 
+    def full_connected(self) -> bool:
+        try:
+            self.require_full_connection()
+        except BridgeError:
+            return False
+        return True
+
     def shortcut_run(self, mode: str) -> dict[str, Any]:
         """What a shortcut executes: no terminal, so every refusal becomes a notification."""
         label = "com ferramentas" if mode == "tools" else "janela"
@@ -3397,13 +3407,23 @@ class Bridge:
             if mode == "web":
                 mode = self.default_desktop_mode()
             if mode == "tools":
-                self.require_tools_ready(self.load_state())
+                # Account, key and plan gates still refuse; Web-only is what a click fixes.
+                self.require_tools_ready(self.load_state(), need_broker=False)
             if not (self.launcher_active() and self.runner.port_in_use(self.paths.port)):
                 self.setup(login_wait=0)
+            if mode == "tools" and not self.full_connected():
+                self.runner.notify(
+                    NOTIFY_TITLE + " — ligando ferramentas",
+                    "Conectando o Full no perfil dedicado (túnel e conector). Se o ChatGPT "
+                    "pedir, ative o conector; a janela abre quando estiver pronto.")
+                self.tools_enable(connector_wait=SHORTCUT_CONNECTOR_WAIT_SECONDS)
             return self.desktop(mode)
         except BridgeError as error:
             body = f"{error}" + {"shortcuts-off": ""}.get(error.code,
                                                          "\nRode: pz ai chatgpt-web setup")
+            if error.code in {"tools-enable-failed", "tunnel-missing", "launcher-inactive"}:
+                body = (f"O Full não conectou: {error}\n"
+                        "Confira túnel e conector: pz ai chatgpt-web tools check")
             if error.code == "tools-not-ready":
                 pending = self.tools_steps()["next"] or {}
                 body = ("O modo com ferramentas ainda não pode abrir.\n"
@@ -3975,6 +3995,17 @@ class Bridge:
         if not tunnel:
             raise BridgeError("informe o túnel uma vez: `tools enable --tunnel-id tunnel_…` "
                               f"(veja `{'pz ai chatgpt-web'} tunnel guide`)", "tunnel-missing")
+        # Given once, reused by later activations (shortcut, setup) even after a rollback.
+        recorded_suffix = state.get("connectorNameSuffix")
+        if connector_name_suffix is None and isinstance(recorded_suffix, str) and re.fullmatch(
+                r"[A-Za-z0-9][A-Za-z0-9 _-]{0,73}", recorded_suffix.strip()):
+            connector_name_suffix = recorded_suffix.strip()
+        if (state.get("tunnelId") != tunnel
+                or (connector_name_suffix and recorded_suffix != connector_name_suffix)):
+            state["tunnelId"] = tunnel
+            if connector_name_suffix:
+                state["connectorNameSuffix"] = connector_name_suffix
+            self.save_state(state)
         if not self.launcher_active() or self.session_present(self.paths.launcher_data) is not True:
             raise BridgeError("rode `setup` antes: launcher ativo e logado são necessários",
                               "launcher-inactive")
