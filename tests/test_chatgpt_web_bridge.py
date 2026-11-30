@@ -1162,6 +1162,58 @@ def test_shortcuts_land_in_menu_and_localised_desktop_on_a_stable_path(host, mon
     assert not bridge.paths.open_wrapper.exists() and native.exists()
 
 
+def test_outdated_manager_snapshot_is_reported_and_refreshed_only_from_its_source(
+        host, monkeypatch):
+    # Menu and login entries run a private copy of the manager. A copy taken
+    # before a fix (e.g. tmpfs runtime key) must not keep reading as installed.
+    bridge, runner, home = installed_shortcuts(host, monkeypatch)
+    bridge.shortcuts_install()
+    source = Path(bridge_module.__file__).resolve()
+    record = json.loads(bridge.paths.manager_source.read_text())
+    assert record["source"] == str(source)
+    assert record["sha256"] == bridge_module.sha256_bytes(source.read_bytes())
+    status = bridge.shortcuts_status()
+    assert status["state"] == "installed" and status["manager"]["current"] is True
+
+    bridge.paths.manager_script.write_text("# older manager revision\n")
+    status = bridge.shortcuts_status()
+    assert status["state"] == "stale"
+    assert status["manager"] == {**status["manager"], "current": False, "refresh": "automatic"}
+    assert bridge.restore_shortcuts() is False  # refreshed, not reinstalled over
+
+    assert bridge.repair()["managerRefreshed"] is True
+    assert bridge.paths.manager_script.read_bytes() == source.read_bytes()
+    assert bridge.shortcuts_status()["state"] == "installed"
+    assert bridge.refresh_managed_entrypoint() is False  # already current
+
+    # A copy installed by another checkout or package may be newer: report it,
+    # never overwrite it implicitly.
+    bridge.paths.manager_script.write_text("# copy from another source\n")
+    bridge.paths.manager_source.write_text(json.dumps({"source": "/usr/lib/phasezero/x.py"}))
+    status = bridge.shortcuts_status()
+    assert status["state"] == "stale"
+    assert status["manager"]["refresh"] == "pz ai chatgpt-web shortcuts install"
+    assert bridge.refresh_managed_entrypoint() is False
+    assert bridge.paths.manager_script.read_text() == "# copy from another source\n"
+    assert bridge.shortcuts_install()["state"] == "installed"  # explicit takeover
+
+
+def test_setup_refreshes_an_outdated_login_manager(host, monkeypatch):
+    bridge, runner, home = ready_host(host, monkeypatch)
+    bridge.package_state = lambda: {"state": "verified", "path": "x", "sha256": "x",
+                                    "unpacked": "verified"}
+    bridge.autostart_enable(True)
+    assert bridge.autostart_status()["state"] == "enabled"
+    bridge.paths.manager_secret_store.write_text("# older helper\n")
+    assert bridge.autostart_status()["state"] == "stale"
+    with pytest.raises(BridgeError) as refused:
+        bridge.autostart_run()  # a foreign/outdated status never starts the session
+    assert refused.value.code == "autostart-off"
+
+    assert bridge.refresh_managed_entrypoint() is True
+    assert bridge.autostart_status()["state"] == "enabled"
+
+
 def test_shortcuts_can_skip_the_desktop_copy_and_leave_on_opt_out(host, monkeypatch):
     bridge, runner, home = installed_shortcuts(host, monkeypatch)
 

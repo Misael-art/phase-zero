@@ -1135,6 +1135,7 @@ class Paths:
         self.manager_script = self.manager_dir / "chatgpt_web_bridge.py"
         self.manager_secret_store = self.manager_dir / "secret_store.py"
         self.manager_windows_secret_store = self.manager_dir / "windows_credential_store.py"
+        self.manager_source = self.manager_dir / "source.json"
         self.autostart_wrapper = self.autostart_bin / "chatgpt-web-autostart.sh"
         self.autostart_target = self.autostart_bin / "chatgpt-web-autostart.target"
         self.open_wrapper = self.autostart_bin / "chatgpt-web-open.sh"
@@ -1698,6 +1699,7 @@ class Bridge:
         return {"repaired": True, "stoppedLaunchers": stopped, "stoppedTunnels": orphans,
                 "quarantinedAutostart": str(quarantined) if quarantined else None,
                 "autostartSettingTurnedOff": settings,
+                "managerRefreshed": self.refresh_managed_entrypoint(),
                 "loginEntryRestored": self.restore_autostart(),
                 "shortcutsRestored": self.restore_shortcuts(),
                 "liveCodexRouteTouched": self.live_route_touched(),
@@ -2167,6 +2169,7 @@ class Bridge:
             raise BridgeError("atualize pela conta principal; as contas dedicadas reutilizam o pacote",
                               "update-instance")
         self.require_opt_in(self.load_state())
+        self.refresh_managed_entrypoint()
         previous_version = PIN["version"]
         if self.runtime_migration_needed() or self.load_state().get("updatePending"):
             report("retomada", "concluindo configuração com o pacote local já conferido")
@@ -2787,6 +2790,8 @@ class Bridge:
                  + ("movido para quarentena" if fixed["quarantinedAutostart"] else "ausente"))
         done("pacote", "baixado e conferido com o pin" if fetched["downloaded"]
              else "já presente e conferido com o pin")
+        if self.refresh_managed_entrypoint():
+            done("gerenciador", "cópia usada por atalhos e início no login atualizada")
         if self.restore_autostart():
             done("início no login", "entrada PhaseZero ausente foi recriada (opt-in já registrado)")
         if self.restore_shortcuts():
@@ -3024,25 +3029,66 @@ class Bridge:
             "início no login (opt-in)", self.paths.autostart_target.name, "não iniciou",
             "pz ai chatgpt-web autostart enable --acknowledge-autostart", "autostart run")
 
+    def manager_files(self) -> tuple[tuple[Path, Path], ...]:
+        """(running source, private snapshot) pairs that menu/login launches execute."""
+        source = Path(__file__).resolve()
+        return ((source, self.paths.manager_script),
+                (source.with_name("secret_store.py"), self.paths.manager_secret_store),
+                (source.with_name("windows_credential_store.py"),
+                 self.paths.manager_windows_secret_store))
+
     def install_managed_entrypoint(self) -> None:
         """Snapshot this manager outside disposable worktrees for menu/login launch."""
         if not self.managed_python().is_file() or not os.access(self.managed_python(), os.X_OK):
             raise BridgeError("Python estável indisponível para o atalho", "manager-python")
-        source = Path(__file__).resolve()
-        helper = source.with_name("secret_store.py")
-        windows_helper = source.with_name("windows_credential_store.py")
         try:
-            script_bytes = source.read_bytes()
-            helper_bytes = helper.read_bytes()
-            windows_helper_bytes = windows_helper.read_bytes()
+            snapshot = [(target, source.read_bytes()) for source, target in self.manager_files()]
         except OSError as error:
             raise BridgeError(f"gerenciador incompleto: {error}", "manager-source") from None
         if self.paths.manager_dir.is_symlink():
             raise BridgeError("diretório do gerenciador é um symlink", "manager-path")
         private_dir(self.paths.manager_dir)
-        atomic_write(self.paths.manager_secret_store, helper_bytes)
-        atomic_write(self.paths.manager_windows_secret_store, windows_helper_bytes)
-        atomic_write(self.paths.manager_script, script_bytes)
+        # Helpers first, script next, record last: an interrupted copy reads as outdated.
+        for target, data in reversed(snapshot):
+            atomic_write(target, data)
+        source = self.manager_files()[0][0]
+        atomic_write(self.paths.manager_source, (json.dumps({
+            "source": str(source), "sha256": sha256_bytes(snapshot[0][1]),
+            "at": iso(self.clock())}, indent=2, sort_keys=True) + "\n").encode())
+
+    def manager_status(self) -> dict[str, Any]:
+        """Is the snapshot the shortcuts run the same code as this manager?
+
+        A copy left by an earlier revision keeps running old key and tunnel
+        handling after the source was fixed. Refresh it automatically only
+        when this same source installed it: another checkout or package may
+        be newer, so replacing its copy needs `shortcuts install`.
+        """
+        running = str(self.manager_files()[0][0])
+        try:
+            record = json.loads(self.paths.manager_source.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            record = None
+        installed_from = record.get("source") if isinstance(record, dict) else None
+        try:
+            current = all(not target.is_symlink() and target.read_bytes() == source.read_bytes()
+                          for source, target in self.manager_files())
+        except OSError:
+            current = False
+        ours = installed_from in (None, running)
+        return {"current": current, "path": str(self.paths.manager_script),
+                "installedFrom": installed_from, "runningFrom": running,
+                "refresh": ("none" if current else "automatic" if ours
+                            else "pz ai chatgpt-web shortcuts install")}
+
+    def refresh_managed_entrypoint(self) -> bool:
+        """Bring an outdated snapshot from this same source up to date; True when rewritten."""
+        if not self.paths.manager_script.is_file():
+            return False  # no menu/login entry was ever installed
+        if self.manager_status()["refresh"] != "automatic":
+            return False
+        self.install_managed_entrypoint()
+        return True
 
     def managed_python(self) -> Path:
         system_python = Path("/usr/bin/python3")
@@ -3086,8 +3132,11 @@ class Bridge:
                  and self.paths.autostart_wrapper.is_file()
                  and self.entrypoint_ready(self.paths.autostart_target)
                  else "inconsistent")
+        manager = self.manager_status() if state != "off" else None
+        if state == "enabled" and manager and not manager["current"]:
+            state = "stale"
         return {"state": state, "entry": str(entry), "optedInAt": (record or {}).get("at"),
-                "startsUpstreamLauncherDirectly": False}
+                "startsUpstreamLauncherDirectly": False, "manager": manager}
 
     def autostart_enable(self, acknowledged: bool) -> dict[str, Any]:
         state = self.load_state()
@@ -3221,10 +3270,13 @@ class Bridge:
                  and len(present) == len(expected) and self.paths.open_wrapper.is_file()
                  and self.entrypoint_ready(self.paths.open_target)
                  else "inconsistent")
+        manager = self.manager_status() if state != "off" else None
+        if state == "installed" and manager and not manager["current"]:
+            state = "stale"
         return {"state": state, "desktopCopy": desktop_copy if record else None,
                 "menu": str(self.paths.applications), "desktop": str(self.user_desktop_dir()),
                 "entries": [str(path) for path in present], "installedAt": (record or {}).get("at"),
-                "listedInPublicCatalog": False}
+                "listedInPublicCatalog": False, "manager": manager}
 
     def shortcuts_install(self, desktop_copy: bool = True) -> dict[str, Any]:
         state = self.load_state()
@@ -3272,8 +3324,8 @@ class Bridge:
                 or self.package_state().get("unpacked") != "verified"):
             return False
         status = self.shortcuts_status()
-        if status["state"] == "installed":
-            return False
+        if status["state"] in ("installed", "stale"):
+            return False  # an outdated manager is refreshed, never reinstalled over
         record = state.get("shortcuts") or {}
         desktop_copy = bool(record.get("desktopCopy", True)) and self.user_desktop_dir().is_dir()
         for path, mode in self.shortcut_files(True):
@@ -3891,6 +3943,7 @@ class Bridge:
 
         Preserve the profile's sandbox and keep both runtime key files on tmpfs.
         """
+        self.refresh_managed_entrypoint()
         state = self.load_state()
         self.require_tools_ready(state, need_broker=False)
         if not full_runtime_supported():
@@ -4242,6 +4295,7 @@ class Bridge:
 
     def desktop(self, mode: str = "web") -> dict[str, Any]:
         """Open Codex Desktop as a separate instance bound to the dedicated profile."""
+        self.refresh_managed_entrypoint()
         state = self.load_state()
         self.require_opt_in(state)
         launcher = self.require_surface("desktop")

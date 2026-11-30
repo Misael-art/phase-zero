@@ -6,6 +6,7 @@ As versões seguem a data de build em `version.json`.
 ## [Unreleased]
 
 ### Corrigido
+- **Atalhos do Codex Web rodavam gerenciador antigo.** Menu, área de trabalho e início no login executam cópia privada do gerenciador; ela só era renovada em `shortcuts install`/`autostart enable`, então correções como a chave do túnel em tmpfs não chegavam ao atalho "com ferramentas". Status passa a comparar a cópia com o código em execução (`manager.current`, estado `stale`); `setup`, `repair`, `tools enable`, `desktop` e `update` renovam a cópia instalada pela mesma origem. Cópia de outro checkout ou pacote só é substituída por `shortcuts install` explícito.
 - **Instalação por cima de apps existentes.** Catálogo, perfis e instaladores passam a consultar um resolvedor único (`linux/capabilities/presence.py`): pacote que fornece o nome (`provides`), Flatpak de usuário ou sistema, programa avulso válido e atalho `.desktop` de outro instalador contam como app presente. Nada é instalado por cima; remoção continua restrita ao que o PhaseZero instalou. Brave nativo, keepassxc embutido no BigLinux, RetroArch Flatpak e Claude Desktop de outro instalador deixam de ganhar segunda cópia.
 - **Estado "desconhecido" em host pt-BR.** Sondas de pacman/Flatpak rodam com mensagens não traduzidas; 71 de 84 itens do catálogo ficavam bloqueados como não verificados.
 - **Status do catálogo lento.** Leitura única do banco do pacman (com `provides`) e das listas Flatpak por escopo: `pz capabilities status` cai de ~8 s para ~0,2 s, longe do limite de 15 s da UI.
