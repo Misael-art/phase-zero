@@ -1214,6 +1214,32 @@ def test_setup_refreshes_an_outdated_login_manager(host, monkeypatch):
     assert bridge.autostart_status()["state"] == "enabled"
 
 
+def test_state_schema_fences_older_managers_and_refuses_newer_states(host):
+    # v1.22.16 accepts only schema 1; writing 2 makes it fail closed instead of
+    # updating to an unaudited runtime or persisting the tunnel key.
+    bridge, runner, home = host
+    state = json.loads(bridge.paths.state.read_text())
+    assert state["schemaVersion"] == bridge_module.SCHEMA_VERSION == 2
+
+    bridge.paths.state.write_text(json.dumps({**state, "schemaVersion": 1}))
+    assert bridge.load_state()["optIn"]  # an older state still reads
+    bridge.save_state(bridge.load_state())
+    assert json.loads(bridge.paths.state.read_text())["schemaVersion"] == 2
+
+    written = json.dumps({**state, "schemaVersion": 3})
+    bridge.paths.state.write_text(written)
+    with pytest.raises(BridgeError) as newer:
+        bridge.tools_enable()
+    assert newer.value.code == "state-newer" and "versão mais nova" in str(newer.value)
+    assert bridge.paths.state.read_text() == written  # nothing rewritten
+
+    for value in (True, "2", None):
+        bridge.paths.state.write_text(json.dumps({**state, "schemaVersion": value}))
+        with pytest.raises(BridgeError) as unknown:
+            bridge.load_state()
+        assert unknown.value.code == "state-corrupt"
+
+
 def test_shortcuts_can_skip_the_desktop_copy_and_leave_on_opt_out(host, monkeypatch):
     bridge, runner, home = installed_shortcuts(host, monkeypatch)
 

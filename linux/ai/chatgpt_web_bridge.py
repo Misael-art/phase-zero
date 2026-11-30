@@ -79,7 +79,13 @@ from pathlib import Path
 from typing import Any, Callable
 
 
-SCHEMA_VERSION = 1
+# state.json schema. Bump whenever an older manager must stop mutating the
+# state: managers check equality, so a bump makes them fail closed.
+#   1: up to v1.22.16.
+#   2: runtime tunnel key on tmpfs and refreshed shortcut snapshots. v1.22.16
+#      would otherwise update to an unaudited runtime and persist the key.
+SCHEMA_VERSION = 2
+READABLE_SCHEMA_VERSIONS = (1, 2)  # older states migrate on the next save
 PRODUCT_ID = "codex-chatgpt-web"
 UNIT_NAME = "pz-chatgpt-web-launcher.service"
 LAUNCHER_SCOPE_GLOB = "app-codex-web-gpt-launcher-*.scope"
@@ -1173,7 +1179,16 @@ class Bridge:
             return {"schemaVersion": SCHEMA_VERSION}
         except (OSError, ValueError):
             raise BridgeError("state.json ilegível; nada foi alterado", "state-corrupt") from None
-        if not isinstance(state, dict) or state.get("schemaVersion") != SCHEMA_VERSION:
+        if not isinstance(state, dict):
+            raise BridgeError("state.json com versão desconhecida", "state-corrupt")
+        version = state.get("schemaVersion")
+        if type(version) is int and version > SCHEMA_VERSION:
+            raise BridgeError(
+                f"Estado do Codex Web gravado por uma versão mais nova do PhaseZero "
+                f"(schema {version}; esta versão entende até {SCHEMA_VERSION}). Atualize o "
+                "PhaseZero ou use a versão que fez a configuração; nada foi alterado.",
+                "state-newer")
+        if type(version) is not int or version not in READABLE_SCHEMA_VERSIONS:
             raise BridgeError("state.json com versão desconhecida", "state-corrupt")
         return state
 
