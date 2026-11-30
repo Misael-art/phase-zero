@@ -250,6 +250,12 @@ DESCRIPTOR_WAIT_SECONDS = 60
 DAEMON_WAIT_SECONDS = 90
 LOGIN_WAIT_SECONDS = 300
 DESKTOP_COMMAND = "codex-desktop"
+OFFICIAL_DESKTOP = Path("/usr/bin/chatgpt")
+OFFICIAL_DESKTOP_ROOT = Path("/usr/lib/chatgpt")
+# Linux builds whose separate Chromium and Codex profiles were verified.
+OFFICIAL_DESKTOP_VERSIONS = {"26.1120.41243-1"}
+WEB_OPT_IN = frozenset({"experimental", "unofficial", "unsigned",
+                        "same-user-boundary", "no-quota-promise"})
 NOTIFY_TITLE = "ChatGPT Web no Codex"
 SMOKE_TOKEN = "PONG"
 # Local shortcuts (menu + desktop). Never listed in the public catalog.
@@ -1205,6 +1211,23 @@ class Bridge:
                 "size": asset["size"], "sha256": asset["sha256"],
                 "destination": str(self.paths.package(asset, version)), "manual": self.manual_download(asset)}
 
+    def downloaded_appimage(self, asset: dict[str, Any]) -> Path | None:
+        """Find only the exact published name in the user's Downloads directory."""
+        directory = self.paths.home / "Downloads"
+        finder = self.executable("xdg-user-dir")
+        if finder:
+            code, output, _ = self.runner.run([finder, "DOWNLOAD"], env=self.env, timeout=2)
+            candidate = Path(output.strip())
+            if code == 0 and candidate.is_absolute() and candidate != self.paths.home:
+                directory = candidate
+        source = directory / asset["name"]
+        try:
+            if not source.is_symlink() and source.is_file() and source.stat().st_size == asset["size"]:
+                return source
+        except OSError:
+            pass
+        return None
+
     def manual_download(self, asset: dict[str, Any]) -> bool:
         return bool(asset["size"] > MANUAL_DOWNLOAD_BYTES or self.paths.instance
                     or self.env.get("PZ_CHATGPT_WEB_NO_DOWNLOAD") == "1")
@@ -1812,11 +1835,11 @@ class Bridge:
             add("codex-cli", self.executable("codex") is not None,
                 "Codex CLI · pz ai setup codex")
         elif target == "desktop":
-            add("codex-desktop", self.executable(DESKTOP_COMMAND) is not None,
-                "Launcher compatível codex-desktop · pz ai desktop status")
-            if self.paths.instance:
-                add("desktop-isolation", desktop_profiles_supported(),
-                    "Launcher com suporte a CODEX_HOME e instância Electron dedicada")
+            runtime = self.desktop_runtime()
+            add("codex-desktop", runtime is not None,
+                runtime[0] if runtime else "Launcher compatível ausente · pz ai desktop status")
+            add("desktop-isolation", runtime is not None,
+                "CODEX_HOME, configuração e armazenamento da janela dedicados")
         active = self.launcher_active()
         busy = self.runner.port_in_use(self.paths.port)
         add("port", active or not busy,
@@ -1909,13 +1932,13 @@ class Bridge:
     # ---- consent ---------------------------------------------------------
 
     def opt_in(self, acknowledged: set[str]) -> dict[str, Any]:
-        required = {"experimental", "unofficial", "unsigned", "same-user-boundary", "no-quota-promise"}
-        missing = sorted(required - acknowledged)
+        missing = sorted(WEB_OPT_IN - acknowledged)
         if missing:
             raise BridgeError("reconhecimentos ausentes: " + ", ".join(missing), "ack-missing")
         state = self.load_state()
-        state["optIn"] = {"at": iso(self.clock()), "acknowledged": sorted(required)}
-        self.save_state(state)
+        if not state.get("optIn"):
+            state["optIn"] = {"at": iso(self.clock()), "acknowledged": sorted(WEB_OPT_IN)}
+            self.save_state(state)
         return {"optIn": True}
 
     def opt_out(self) -> dict[str, Any]:
@@ -2007,6 +2030,8 @@ class Bridge:
             shared = self.paths.pin_root / "packages" / PIN["version"] / asset["name"]
             if not shared.is_symlink() and self.package_matches(shared, asset):
                 return {**self.import_package(shared, asset), "downloaded": False}
+        if source := self.downloaded_appimage(asset):
+            return {**self.import_package(source, asset), "downloaded": False}
         if self.manual_download(asset):
             raise self.manual_download_error(asset)
         blocked = set(self.preflight()["blocked"]) & {"filesystem-permissions", "disk", "platform"}
@@ -2052,7 +2077,7 @@ class Bridge:
         staging = self.paths.packages / "app.next"
         shutil.rmtree(staging, ignore_errors=True)
         code, out, err = self.runner.run(
-            ["unsquashfs", "-o", str(squashfs_offset(image)), "-q", "-n", "-no-xattrs",
+            ["unsquashfs", "-processors", "1", "-o", str(squashfs_offset(image)), "-q", "-n", "-no-xattrs",
              "-d", str(staging), str(image)], timeout=300)
         try:
             binary = staging / LAUNCHER_BINARY
@@ -2447,6 +2472,8 @@ class Bridge:
 
     def desktop_dir(self) -> Path | None:
         """Install directory of Codex Desktop; its command may be a one-line exec wrapper."""
+        if self.official_desktop():
+            return OFFICIAL_DESKTOP_ROOT
         launcher = shutil.which(DESKTOP_COMMAND, path=self.env.get("PATH"))
         if not launcher:
             return None
@@ -4056,18 +4083,41 @@ class Bridge:
         if connector.get("ok") is not True:
             raise BridgeError(f"conector: {connector.get('detail')}", "connector-unavailable")
 
+    def official_desktop(self) -> str | None:
+        """Recognize the installed, validated Arch build without relinking its launcher."""
+        try:
+            if (OFFICIAL_DESKTOP.resolve(strict=True) != OFFICIAL_DESKTOP_ROOT / "codex-launcher"
+                    or not os.access(OFFICIAL_DESKTOP, os.X_OK)
+                    or not os.access(OFFICIAL_DESKTOP_ROOT / "ChatGPT", os.X_OK)):
+                return None
+        except (OSError, RuntimeError):
+            return None
+        code, output, _ = self.runner.run(["/usr/bin/pacman", "-Q", "chatgpt-bin"], timeout=2)
+        package = output.strip().split()
+        if code == 0 and len(package) == 2 and package[0] == "chatgpt-bin" and package[1] in OFFICIAL_DESKTOP_VERSIONS:
+            return str(OFFICIAL_DESKTOP)
+        return None
+
+    def desktop_runtime(self) -> tuple[str, str] | None:
+        if official := self.official_desktop():
+            return official, "chatgpt-bin"
+        if (launcher := self.executable(DESKTOP_COMMAND)) and desktop_profiles_supported():
+            return launcher, "codex-desktop"
+        return None
+
     def require_surface(self, target: str) -> str:
         desktop = target == "desktop"
-        launcher = self.executable(DESKTOP_COMMAND if desktop else "codex")
-        if not launcher:
-            raise BridgeError("Launcher Desktop compatível ausente. Abra Instalar Codex Desktop "
-                              "em Contas Codex ou consulte `pz ai desktop status`." if desktop else
-                              "Codex CLI ausente. Use `pz ai setup codex`.",
-                              "desktop-missing" if desktop else "codex-missing")
-        if desktop and self.paths.instance and not desktop_profiles_supported():
-            raise BridgeError("Launcher Desktop sem isolamento de múltiplas contas comprovado.",
-                              "desktop-isolation")
-        return launcher
+        if desktop:
+            if runtime := self.desktop_runtime():
+                return runtime[0]
+            if self.executable(DESKTOP_COMMAND):
+                raise BridgeError("Launcher Desktop sem isolamento de múltiplas contas comprovado.",
+                                  "desktop-isolation")
+            raise BridgeError("Launcher Desktop compatível ausente. Consulte `pz ai desktop status`.",
+                              "desktop-missing")
+        if launcher := self.executable("codex"):
+            return launcher
+        raise BridgeError("Codex CLI ausente. Use `pz ai setup codex`.", "codex-missing")
 
     def default_desktop_mode(self) -> str:
         return "web" if self.load_state().get("desiredMode") == "browser-only" else "tools"
@@ -4099,23 +4149,36 @@ class Bridge:
         else:
             self.require_ready(state)
         self.sync_account_theme()
-        env = dict(self.env)
+        env = {key: value for key, value in self.env.items()
+               if not key.startswith(("CODEX_", "OPENAI_", "ELECTRON_"))}
         env["CODEX_HOME"] = str(self.paths.codex_home)
-        env["CODEX_MULTI_LAUNCH"] = "1"
-        if self.paths.instance:
-            if len(os.fsencode(self.paths.codex_home / "ipc/ipc.sock")) > 107:
-                raise BridgeError("Caminho do perfil excede limite de socket Linux; use raiz de dados mais curta.", "desktop-path")
-            slot = int(self.env["PZ_CHATGPT_WEB_SLOT"])
-            base = self.paths.root.parent / "desktop" / "web"
-            source_config = Path(self.env.get("PZ_CODEX_ACCOUNTS_XDG_CONFIG_HOME")
-                                 or self.paths.autostart_dir.parent)
-            def backup_map(path: Path) -> None:
-                private_dir(self.paths.journal)
-                atomic_write(self.paths.journal / f"user-dirs-{sha256_file(path)}.dirs", path.read_bytes())
-            sync_desktop_user_dirs(self.paths.home, source_config, base / "config", backup_map)
-            for key, folder in (("XDG_CONFIG_HOME", "config"), ("XDG_STATE_HOME", "state"),
-                                ("XDG_CACHE_HOME", "cache")):
-                env[key] = str(base / folder)
+        if self.paths.instance and len(os.fsencode(self.paths.codex_home / "ipc/ipc.sock")) > 107:
+            raise BridgeError("Caminho do perfil excede limite de socket Linux; use raiz de dados mais curta.", "desktop-path")
+        slot = int(self.env["PZ_CHATGPT_WEB_SLOT"]) if self.paths.instance else 0
+        base = (self.paths.root.parent / "desktop/web" if self.paths.instance
+                else self.paths.root / "desktop")
+        if self.paths.instance and base.parent.is_symlink():
+            raise BridgeError("Diretório Desktop redirecionado por link simbólico.", "desktop-path")
+        for folder in (base, *(base / name for name in ("config", "state", "cache", "electron"))):
+            if folder.is_symlink():
+                raise BridgeError("Diretório Desktop redirecionado por link simbólico.", "desktop-path")
+            private_dir(folder)
+        source_config = Path(self.env.get("PZ_CODEX_ACCOUNTS_XDG_CONFIG_HOME")
+                             or self.paths.autostart_dir.parent)
+
+        def backup_map(path: Path) -> None:
+            private_dir(self.paths.journal)
+            atomic_write(self.paths.journal / f"user-dirs-{sha256_file(path)}.dirs", path.read_bytes())
+
+        sync_desktop_user_dirs(self.paths.home, source_config, base / "config", backup_map)
+        for key, folder in (("XDG_CONFIG_HOME", "config"), ("XDG_STATE_HOME", "state"),
+                            ("XDG_CACHE_HOME", "cache")):
+            env[key] = str(base / folder)
+        if launcher == str(OFFICIAL_DESKTOP):
+            env["CODEX_ELECTRON_USER_DATA_PATH"] = str(base / "electron")
+            command = [launcher, f"--user-data-dir={base / 'electron'}"]
+        else:
+            env["CODEX_MULTI_LAUNCH"] = "1"
             port = 22101 + slot * 4
             env["CODEX_WEBVIEW_PORT"] = str(port)
             env["CODEX_MULTI_LAUNCH_PORT_RANGE"] = f"{port}-{port}"
@@ -4127,7 +4190,7 @@ class Bridge:
                             "codexHome": str(self.paths.codex_home),
                             "guidance": ["Janela existente deste perfil trazida para frente."]}
                 raise BridgeError("Janela Web deste perfil já aberta ou porta ocupada; selecione sua janela.", "desktop-open")
-        command = [launcher, "--new-instance"]
+            command = [launcher, "--new-instance"]
         if self.paths.instance:
             command.append(f"--class=phasezero-codex-{self.paths.instance}-web")
         pid = self.runner.spawn(command, env)

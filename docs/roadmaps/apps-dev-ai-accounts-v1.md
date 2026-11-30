@@ -3594,3 +3594,20 @@ e restaurar a rota na falha. Confirmar atualização e retomada após interrupç
 G2/Windows e publicação no catálogo continuam condicionados aos gates PXA-010.
 [Release 6.2.0](https://github.com/miuuyy/codex-chatgpt-web/releases/tag/v6.2.0)
 [Validação upstream do modo manual](https://github.com/miuuyy/codex-chatgpt-web/blob/v6.1.14/src/adapters/chatgpt-web/index.ts#L377-L384).
+
+#### Retomada no Steam Deck com ChatGPT Desktop Linux
+
+O gerenciador de contas reconhece `chatgpt-bin 26.1120.41243-1` como
+launcher da janela Web. O perfil Web recebe seu próprio `CODEX_HOME`,
+diretório Chromium e configuração XDG. O pacote comunitário continua
+disponível como alternativa quando suporta múltiplas instâncias. Uma
+versão oficial diferente exige validação antes de entrar na lista.
+O plano Desktop verifica o mesmo launcher usado na abertura.
+
+O painel registra o aceite experimental e prepara a versão auditada
+a partir do AppImage encontrado em Downloads. `setup` confere tamanho
+e SHA-256 antes de importar e extrai com um único processador.
+Arquivos em outro local ainda podem ser importados pela seleção manual.
+O download acima de 70 MB, o login, o vínculo do conector e o depósito
+da chave de uso do túnel continuam ações do operador. O Full mantém
+os gates de aprovações e do teste de ferramenta explícito.

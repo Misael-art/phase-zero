@@ -179,9 +179,13 @@ class CodexProfilesPanel(QWidget):
         connection = (*tools, "--action", "status")
         checked = web["lastToolTest"] or {}
         mode = "Full" if web["desiredMode"] == "full" else "Somente Web"
+        available = web["packageAvailable"] or web["downloadAvailable"]
         detail = (f"Modo escolhido: {mode} · AppImage {plan['version']}."
                   + (" Pacote local disponível para conferência." if web["packageAvailable"] else
-                     " Baixe o AppImage e selecione o arquivo para importar.")
+                     " AppImage em Downloads. A preparação confere e importa o arquivo."
+                     if web["downloadAvailable"] else
+                     " Baixe o AppImage em Downloads ou selecione o arquivo em outra pasta.")
+                  + ("" if desktop_installed else " Launcher isolado indisponível para abrir o Desktop Web.")
                   + (" Transporte Web preparado. Conecte Full para abrir."
                      if web["mode"] == "browser-only" and mode == "Full" else "")
                   + (" Ferramenta de leitura confirmada no último teste." if checked.get("ok") else
@@ -203,17 +207,25 @@ class CodexProfilesPanel(QWidget):
             grid.addWidget(button, position // 2, position % 2)
             position += 1
 
+        if not web["optIn"]:
+            action("Ativar integração Web", "codexProfileWebOptIn",
+                   ("web-opt-in", profile, "--acknowledge-web-risks"),
+                   primary=True, mutable=True, preview=(*archive, "plan"),
+                   guide="Integração experimental e não oficial. O AppImage não tem assinatura de plataforma. "
+                         "Processos do mesmo usuário têm acesso à porta local. Limites da conta continuam valendo.",
+                   impact="Registra o aceite da integração para esta conta.")
         action("Baixar / importar AppImage", "codexProfileWebImport", (*archive, "import", "--file", "{input}"),
-               primary=not web["packageAvailable"], mutable=True,
+               primary=web["optIn"] and not available, mutable=True,
                preview=(*archive, "plan", "--file", "{input}"),
                parameters=(ActionParameter("input", "AppImage baixado", "file"),),
                guide=f"Baixe a versão {plan['version']} pelo navegador. "
-                     f"O PhaseZero confere os {plan['size']:,} bytes e o SHA-256 na importação.",
+                     f"São {plan['size']:,} bytes, SHA-256 {plan['sha256']}. "
+                     f"Destino gerenciado: {plan['destination']}.",
                links=(("Baixar AppImage", plan["url"]),),
                impact="Copia somente o AppImage validado para a área privada do PhaseZero.", timeout=600)
         task = "web-setup-browser" if web["desiredMode"] == "browser-only" else "web-setup"
         action("Preparar / login Web", "codexProfileWebSetup", ("terminal", profile, "--task", task),
-               enabled=web["packageAvailable"], primary=web["packageAvailable"] and not web["configured"])
+               enabled=web["optIn"], primary=web["optIn"] and available and not web["configured"])
         action("Verificar conexão", "codexProfileWebToolsStatus", connection)
         if web["configured"]:
             action("Abrir " + mode, "codexProfileWeb", ("open", profile, "--surface", "web"),
@@ -349,16 +361,16 @@ class CodexProfilesPanel(QWidget):
         if not snapshot["cliInstalled"]:
             missing.append(("Instalar Codex CLI", ("ai", "setup", "codex"),
                             ("ai", "codex-profiles", "list")))
-        if not snapshot["desktopInstalled"]:
-            missing.append(("Instalar Codex Desktop", ("ai", "desktop", "install-codex-ready"),
+        if not snapshot["desktopInstalled"] and not snapshot["webDesktopAvailable"]:
+            missing.append(("Diagnosticar Codex Desktop", ("ai", "desktop", "status"),
                             ("ai", "desktop", "status")))
         for text, args, preview in missing:
             button = QPushButton(text)
             button.setObjectName("installCodexProfileRuntime")
             spec = ActionSpec(
                 id="ai.codex-profiles.install", category="Contas e conexões", title=text,
-                description="Usa instalador existente; Desktop requer pacote local preparado.",
-                args=args, icon="system-software-install", mutable=True, preview_args=preview,
+                description="Confere o gerenciador Desktop ou instala o CLI no perfil de usuário.",
+                args=args, icon="system-software-install", mutable=args[-1] != "status", preview_args=preview,
                 impact="Instala ferramenta compartilhada. Login continua separado por perfil.",
             )
             button.clicked.connect(lambda _checked=False, spec=spec: self.action_requested.emit(spec))
@@ -451,7 +463,7 @@ class CodexProfilesPanel(QWidget):
             web_state.setObjectName("codexProfileWebState")
             web_state.setWordWrap(True)
             layout.addWidget(web_state)
-            self._web_actions(layout, row, snapshot["desktopInstalled"])
+            self._web_actions(layout, row, snapshot["webDesktopAvailable"])
             manage_line = QHBoxLayout()
             login = QPushButton("Login CLI")
             login.setObjectName("codexProfileLogin")

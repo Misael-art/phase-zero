@@ -115,7 +115,7 @@ class FakeRunner:
         target.write_bytes(self.download_bytes)
 
     def port_in_use(self, port):
-        return self.port_busy
+        return self.port_busy and (port == DEFAULT_PORT or port >= 24000)
 
     def spawn(self, args, env):
         self.spawned.append((list(args), dict(env)))
@@ -180,7 +180,8 @@ def write_profile(profile: Path, signed_in: bool, auto_start: bool = True) -> No
 
 
 @pytest.fixture
-def host(tmp_path):
+def host(tmp_path, monkeypatch):
+    monkeypatch.setattr(bridge_module, "desktop_profiles_supported", lambda: True)
     home = tmp_path / "home"
     home.mkdir()
     runner = FakeRunner()
@@ -491,6 +492,25 @@ def test_desktop_refuses_when_route_is_inactive(host, monkeypatch):
 
     assert error.value.code == "route-inactive"
     assert runner.spawned == [] and runner.notifications == []
+
+
+def test_official_desktop_uses_only_dedicated_web_storage(host, monkeypatch):
+    bridge, runner, home = ready_host(host, monkeypatch)
+    monkeypatch.setattr(bridge, "official_desktop", lambda: "/usr/bin/chatgpt")
+    bridge.env["CODEX_ELECTRON_USER_DATA_PATH"] = str(home / "existing-session")
+    bridge.env["OPENAI_BASE_URL"] = "http://127.0.0.1:4000"
+
+    assert "codex-desktop" not in bridge.plan("desktop")["preflight"]["blocked"]
+    bridge.desktop()
+
+    args, env = runner.spawned[0]
+    base = bridge.paths.root / "desktop"
+    assert args == ["/usr/bin/chatgpt", f"--user-data-dir={base / 'electron'}"]
+    assert env["CODEX_HOME"] == str(bridge.paths.codex_home)
+    assert env["CODEX_ELECTRON_USER_DATA_PATH"] == str(base / "electron")
+    assert env["XDG_CONFIG_HOME"] == str(base / "config")
+    assert env["XDG_STATE_HOME"] == str(base / "state")
+    assert "OPENAI_BASE_URL" not in env
 
 
 def test_profile_policy_tolerates_desktop_housekeeping_but_not_contract_breaks(host, monkeypatch):
@@ -1799,6 +1819,27 @@ def test_preflight_checks_only_the_requested_surface(host, monkeypatch):
     with pytest.raises(BridgeError) as error:
         bridge.setup(target="desktop")
     assert error.value.code == "desktop-missing"
+
+
+def test_fetch_reuses_download_only_after_hash_verification(host, monkeypatch):
+    bridge, runner, home = host
+    clean_preflight(monkeypatch, bridge)
+    asset = pin_payload(bridge, PAYLOAD)
+    monkeypatch.setattr(bridge_module, "MANUAL_DOWNLOAD_BYTES", len(PAYLOAD) - 1)
+    downloads = home / "Downloads"
+    downloads.mkdir()
+    source = downloads / asset["name"]
+    source.write_bytes(b"x" * len(PAYLOAD))
+    with pytest.raises(BridgeError) as error:
+        bridge.fetch()
+    assert error.value.code == "hash-mismatch"
+    assert not bridge.paths.package(asset).exists()
+
+    source.write_bytes(PAYLOAD)
+    assert bridge.fetch()["imported"]
+    assert not bridge.fetch()["downloaded"]
+    assert runner.downloads == []
+    assert source.read_bytes() == PAYLOAD
 
 
 def test_guided_setup_reports_full_pending_instead_of_falling_back(host, monkeypatch):

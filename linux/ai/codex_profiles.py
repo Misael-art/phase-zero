@@ -635,6 +635,7 @@ class CodexProfiles:
         return {"configured": bool(state.get("optIn") and config.get("mode") in {"browser-only", "full"}),
                 "mode": config.get("mode"), "desiredMode": state.get("desiredMode", DEFAULT_WEB_MODE),
                 "optIn": bool(state.get("optIn")), "supported": bool(version),
+                "downloadAvailable": bool(version and bridge.downloaded_appimage(bridge.asset())),
                 "packageAvailable": package["state"] == "present-unchecked" or reusable,
                 "package": version, "lastToolTest": bridge.last_tool_test(state)}
 
@@ -654,7 +655,8 @@ class CodexProfiles:
                              "webConfigured": web["configured"], "webAccess": self.web_access(row)})
         return {"schemaVersion": 1, "profiles": profiles,
             "cliInstalled": bool(shutil.which("codex", path=self.env.get("PATH"))),
-            "desktopInstalled": bool(shutil.which("codex-desktop", path=self.env.get("PATH")))}
+            "desktopInstalled": bool(shutil.which("codex-desktop", path=self.env.get("PATH"))),
+            "webDesktopAvailable": self.bridge(self._current).desktop_runtime() is not None}
 
     @staticmethod
     def icon_svg(row: dict, *, web_color: str | None = None) -> str:
@@ -1002,7 +1004,7 @@ class CodexProfiles:
 
 
 def main(argv: list[str] | None = None) -> int:
-    from linux.ai.chatgpt_web_bridge import BridgeError, PLAN_MCP_CAPABILITY
+    from linux.ai.chatgpt_web_bridge import BridgeError, PLAN_MCP_CAPABILITY, WEB_OPT_IN
 
     parser = argparse.ArgumentParser(prog="pz ai codex-profiles")
     parser.add_argument("--json", action="store_true")
@@ -1029,6 +1031,9 @@ def main(argv: list[str] | None = None) -> int:
     policy = sub.add_parser("web-policy")
     policy.add_argument("id")
     policy.add_argument("--mode", choices=("auto", "on", "off"), required=True)
+    consent = sub.add_parser("web-opt-in")
+    consent.add_argument("id")
+    consent.add_argument("--acknowledge-web-risks", action="store_true", required=True)
     tools = sub.add_parser("web-tools")
     tools.add_argument("id")
     tools.add_argument("--action", choices=("status", "enable", "test", "disable"), default="status")
@@ -1090,6 +1095,10 @@ def main(argv: list[str] | None = None) -> int:
             result = manager.rename(args.id, args.label, args.color)
         elif args.command == "web-policy":
             result = manager.set_web_policy(args.id, args.mode)
+        elif args.command == "web-opt-in":
+            row = manager.require_active(args.id)
+            manager.require_web_enabled(row)
+            result = manager.bridge(row).opt_in(WEB_OPT_IN)
         elif args.command == "web-archive":
             row = manager.require_active(args.id)
             manager.require_web_enabled(row)
