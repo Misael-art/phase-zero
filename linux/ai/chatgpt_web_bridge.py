@@ -3584,6 +3584,7 @@ class Bridge:
         secret = secret.strip()
         if not secret:
             raise BridgeError("chave vazia", "empty-key")
+        self.validate_runtime_key(secret)
         module = load_sibling("secret_store")
         store = self.secret_store()
         previous = (state.get("runtimeKey") or {}).get("ref")
@@ -3600,6 +3601,25 @@ class Bridge:
                                "rotateBy": iso(stored + dt.timedelta(days=rotate_days))}
         self.save_state(state)
         return self.key_status(state)
+
+    @staticmethod
+    def validate_runtime_key(secret: str) -> None:
+        if not re.fullmatch(r"sk-[A-Za-z0-9_-]+", secret):
+            raise BridgeError("formato inválido da chave. Copie só a chave da Platform e "
+                              "cole no campo oculto, sem formatação.", "runtime-key-format")
+
+    def key_dialog(self) -> str:
+        dialog = self.executable("kdialog")
+        if not dialog:
+            raise BridgeError("KDialog indisponível; use a entrada oculta no terminal.",
+                              "secret-dialog-unavailable")
+        code, secret, _ = self.runner.run(
+            [dialog, "--title", "Codex Web — cofre de chaves",
+             "--password", "Cole a chave de runtime com permissão Tunnels Read + Use."],
+            env=self.env, timeout=600)
+        if code:
+            raise BridgeError("entrada da chave cancelada ou indisponível.", "secret-dialog-cancelled")
+        return secret
 
     def key_stage(self) -> dict[str, Any]:
         """Materialise the key on tmpfs for a managed setup."""
@@ -3651,6 +3671,7 @@ class Bridge:
             raise BridgeError(f"cofre do sistema indisponível: {error}", "secret-store") from None
         if not secret:
             raise BridgeError("chave não encontrada no cofre", "key-missing")
+        self.validate_runtime_key(secret)
         target = target or directory / "runtime-key"
         atomic_write(target, secret.encode())
         return str(target)
@@ -3838,21 +3859,30 @@ class Bridge:
                    f"bridge não abriu 127.0.0.1:{self.paths.port}", "daemon-timeout")
         return result
 
+    def _full_setup_files(self) -> dict[str, Path]:
+        core, *journals = self._integration_files()
+        return {"core-config.json": core, "codex-config.toml": self.paths.codex_config,
+                **{journal.name: journal for journal in journals}}
+
     def _snapshot_configs(self, label: str) -> Path:
         private_dir(self.paths.journal)
-        folder = private_dir(self.paths.journal
-                             / f"{label}-{self.clock().strftime('%Y%m%dT%H%M%SZ')}")
-        for source, name in ((self.paths.core_home / "config.json", "core-config.json"),
-                             (self.paths.codex_config, "codex-config.toml")):
+        folder = Path(tempfile.mkdtemp(dir=self.paths.journal, prefix=f"{label}-"))
+        missing = []
+        for name, source in self._full_setup_files().items():
             if source.is_file():
                 atomic_write(folder / name, source.read_bytes())
+            else:
+                missing.append(name)
+        atomic_write(folder / "missing.json", json.dumps(missing).encode())
         return folder
 
     def _restore_configs(self, folder: Path) -> None:
-        for name, target in (("core-config.json", self.paths.core_home / "config.json"),
-                             ("codex-config.toml", self.paths.codex_config)):
+        missing = json.loads((folder / "missing.json").read_bytes())
+        for name, target in self._full_setup_files().items():
             if (folder / name).is_file():
                 atomic_write(target, (folder / name).read_bytes())
+            elif name in missing:
+                target.unlink(missing_ok=True)
         self.restart_launcher()
 
     def tools_enable(self, tunnel_id: str | None = None, *, connector_wait: int = 0,
@@ -4398,6 +4428,8 @@ def build_parser() -> argparse.ArgumentParser:
     key = tunnel_sub.add_parser("key")
     key.add_argument("action", choices=("store", "status", "stage", "unstage", "revoke"))
     key.add_argument("--rotate-days", type=int, default=KEY_ROTATION_DEFAULT_DAYS)
+    key.add_argument("--password-dialog", action="store_true",
+                     help="abre um campo gráfico oculto para colar a chave")
     autostart = sub.add_parser("autostart", help="início no login (opt-in)")
     autostart.add_argument("action", choices=("status", "enable", "disable", "run"))
     autostart.add_argument("--acknowledge-autostart", action="store_true")
@@ -4486,7 +4518,8 @@ def dispatch(bridge: Bridge, args: argparse.Namespace) -> Any:
         if args.tunnel_command == "guide":
             return bridge.tunnel_guide()
         if args.action == "store":
-            return bridge.key_store(read_secret(sys.stdin), args.rotate_days)
+            secret = bridge.key_dialog() if args.password_dialog else read_secret(sys.stdin)
+            return bridge.key_store(secret, args.rotate_days)
         if args.action == "status":
             return bridge.key_status(bridge.load_state())
         return {"stage": bridge.key_stage, "unstage": bridge.key_unstage,

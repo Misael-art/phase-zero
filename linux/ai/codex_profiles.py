@@ -749,6 +749,8 @@ class CodexProfiles:
         command = [str(pz), "ai", "codex-profiles"]
         if task == "web-key":
             command += ["web", profile_id, "tunnel", "key", "store"]
+            if shutil.which("kdialog", path=self.env.get("PATH")):
+                command.append("--password-dialog")
         elif task in {"web-setup", "web-setup-browser"}:
             command += ["web", profile_id, "setup"]
             if task == "web-setup-browser":

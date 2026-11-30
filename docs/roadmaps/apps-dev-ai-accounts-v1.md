@@ -3625,3 +3625,10 @@ de configuração e execução. Em cada inicialização Full, lê a chave do
 cofre e prepara somente a cópia em memória. Se o diretório persistente
 já contém segredos de uma ativação anterior, a ativação é recusada para
 revisão e rotação. A sessão normal do Codex tem seu próprio túnel e perfil.
+
+O botão de guardar chave abre um campo gráfico oculto quando KDialog
+está disponível. O cofre rejeita texto com controles de terminal e
+mantém a chave existente se a nova entrada for inválida. A ativação
+também valida o formato de chaves já guardadas antes de tocar na rota.
+O rollback restaura os registros de integração upstream junto com os
+arquivos de configuração.

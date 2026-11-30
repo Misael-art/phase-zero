@@ -978,7 +978,7 @@ def test_tools_gate_refuses_while_launcher_stays_browser_only(host):
     bridge.clock = lambda: base
     bridge.record_eligibility("pro", "yes", "use", "yes")
     bridge._secret_store = FakeVault()
-    bridge.key_store("runtime-key-material", 30)
+    bridge.key_store("sk-test-runtime-key-material", 30)
     configure(bridge, runner, route_active=False)  # upstream mode: browser-only
 
     with pytest.raises(BridgeError) as error:
@@ -993,15 +993,15 @@ def test_runtime_key_never_lands_in_state_or_errors(host):
     vault = FakeVault()
     bridge._secret_store = vault
 
-    status = bridge.key_store("super-segredo-42", 30)
+    status = bridge.key_store("sk-test-super-segredo-42", 30)
 
     assert status["state"] == "stored" and status["store"] == "os-secret-store"
     reference = bridge.load_state()["runtimeKey"]["ref"]
     assert reference.startswith("secret-service:")
-    assert vault.items[reference] == "super-segredo-42"
+    assert vault.items[reference] == "sk-test-super-segredo-42"
     raw = bridge.paths.state.read_text()
-    assert "super-segredo-42" not in raw
-    assert "super-segredo-42" not in json.dumps(status)
+    assert "sk-test-super-segredo-42" not in raw
+    assert "sk-test-super-segredo-42" not in json.dumps(status)
 
     with pytest.raises(BridgeError) as empty:
         bridge.key_store("   ", 30)
@@ -1009,6 +1009,11 @@ def test_runtime_key_never_lands_in_state_or_errors(host):
     with pytest.raises(BridgeError) as out_of_range:
         bridge.key_store("x", 0)
     assert out_of_range.value.code == "rotation-range"
+    with pytest.raises(BridgeError) as malformed:
+        bridge.key_store("sk-test-\x1b[201~clipboard", 30)
+    assert malformed.value.code == "runtime-key-format"
+    assert "clipboard" not in str(malformed.value)
+    assert bridge.load_state()["runtimeKey"]["ref"] == reference
 
 
 # ---- shortcuts, the two Desktop modes and consented history ----------------
@@ -1039,7 +1044,7 @@ def ready_host(host, monkeypatch, mode: str = "browser-only"):
 def tools_gate_met(bridge: Bridge) -> None:
     bridge.record_eligibility("business", "yes", "use", "yes")
     bridge._secret_store = FakeVault()
-    bridge.key_store("runtime-key-material", 30)
+    bridge.key_store("sk-test-runtime-key-material", 30)
 
 
 def test_desktop_guidance_uses_the_labels_the_selector_really_shows(host, monkeypatch):
@@ -1497,7 +1502,7 @@ def test_tools_steps_walk_to_enable_tunnel_and_connector(host, monkeypatch):
     assert "tunnel key store" in bridge.tools_steps()["next"]["action"]
 
     bridge._secret_store = FakeVault()
-    bridge.key_store("runtime-key-material", 30)
+    bridge.key_store("sk-test-runtime-key-material", 30)
     runtime = next(item for item in bridge.tools_steps()["steps"] if item["id"] == "full-runtime")
     assert runtime["ok"] is True
     step = bridge.tools_steps()["next"]
@@ -1523,7 +1528,7 @@ def test_tools_steps_walk_to_enable_tunnel_and_connector(host, monkeypatch):
     runner.connector = FakeRunner().connector
     done = bridge.tools_steps()
     assert done["ready"] is True and done["next"] is None
-    assert "runtime-key-material" not in json.dumps(done)
+    assert "sk-test-runtime-key-material" not in json.dumps(done)
 
 
 def test_tools_check_trusts_tunnel_health_over_upstream_doctor(host, monkeypatch):
@@ -1560,15 +1565,20 @@ def test_tools_enable_switches_to_full_and_rolls_back_on_failure(host, monkeypat
     monkeypatch.setattr(bridge, "restart_launcher", lambda: None)
     config = bridge.paths.core_home / "config.json"
     browser_only = config.read_text()
+    _, primary, recovery = bridge._integration_files()
+    primary.parent.mkdir(exist_ok=True)
+    primary.write_text('{"mode": "browser-only"}')
     tunnel = "tunnel_" + "c" * 32
     seen: list[list[str]] = []
 
     def reconfigure(args):
         seen.append(args)
         staged = Path(args[args.index("--runtime-key-file") + 1])
-        assert staged.read_text() == "runtime-key-material"
+        assert staged.read_text() == "sk-test-runtime-key-material"
         config.write_text(json.dumps({**json.loads(browser_only), "mode": "full",
                                       "tunnel": {"tunnelId": tunnel}}))
+        primary.write_text('{"mode": "full"}')
+        recovery.write_text('{"mode": "full"}')
         return 0, "Setup complete: full", ""
 
     monkeypatch.setattr(bridge, "_reconfigure_upstream", reconfigure)
@@ -1584,11 +1594,15 @@ def test_tools_enable_switches_to_full_and_rolls_back_on_failure(host, monkeypat
     assert bridge.tools_enable()["changed"] is False  # idempotent, tunnel remembered
 
     config.write_text(browser_only)
+    primary.write_text('{"mode": "browser-only"}')
+    recovery.unlink()
     runner.connector = {"ok": False, "detail": "nenhum conector ChatGPT ligado a este túnel"}
     with pytest.raises(BridgeError) as error:
         bridge.tools_enable()
     assert error.value.code == "tools-enable-failed" and "modo Web restaurado" in str(error.value)
     assert json.loads(config.read_text())["mode"] == "browser-only"
+    assert primary.read_text() == '{"mode": "browser-only"}'
+    assert not recovery.exists()
     assert not (bridge.paths.runtime / "runtime-key").exists()
 
 
@@ -2048,7 +2062,7 @@ def test_launch_migrates_before_new_launcher_can_upgrade_the_same_journals(host,
             assert bridge.upstream_config()["releaseVersion"] == PINNED
             assert not bridge.runtime_migration_needed()
             assert not runtime_key.exists()
-            assert (bridge.paths.runtime / "secrets" / runtime_key.name).read_text() == "runtime-key-material"
+            assert (bridge.paths.runtime / "secrets" / runtime_key.name).read_text() == "sk-test-runtime-key-material"
             runner.unit_active = True
         return original_run(args, **kwargs)
     monkeypatch.setattr(runner, "run", run)
