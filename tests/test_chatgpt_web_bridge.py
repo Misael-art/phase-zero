@@ -185,8 +185,11 @@ def host(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir()
     runner = FakeRunner()
+    mount_fs_type = bridge_module.mount_fs_type
+    monkeypatch.setattr(bridge_module, "mount_fs_type",
+                        lambda path: "tmpfs" if Path(path).is_relative_to(home / "run") else mount_fs_type(path))
     env = {"HOME": str(home), "PATH": "/usr/bin", "PZ_CHATGPT_WEB_SETTLE_SECONDS": "0",
-           "PZ_CHATGPT_WEB_POLL_SECONDS": "0"}
+           "PZ_CHATGPT_WEB_POLL_SECONDS": "0", "XDG_RUNTIME_DIR": str(home / "run")}
     bridge = Bridge(env=env, runner=runner)
     bridge.opt_in(ACKS)
     return bridge, runner, home
@@ -1589,6 +1592,44 @@ def test_tools_enable_switches_to_full_and_rolls_back_on_failure(host, monkeypat
     assert not (bridge.paths.runtime / "runtime-key").exists()
 
 
+def test_upstream_full_setup_mounts_secrets_in_ram_and_refuses_existing_disk_copy(host, monkeypatch):
+    bridge, runner, _ = ready_host(host, monkeypatch)
+    secrets = bridge.paths.core_home / "secrets"
+    bridge.upstream_cli(["setup", "--full"])
+    assert f"BindPaths={bridge.paths.runtime / 'secrets'}:{secrets}" in runner.calls[-1]
+    assert not list(secrets.iterdir())
+
+    (secrets / "tunnel-runtime-automatic.key").write_text("dummy")
+    with pytest.raises(BridgeError) as error:
+        bridge.upstream_cli(["setup", "--full"])
+    assert error.value.code == "runtime-key-on-disk"
+    assert (secrets / "tunnel-runtime-automatic.key").read_text() == "dummy"
+
+
+def test_tools_enable_waits_for_connector_while_tunnel_is_ready(host, monkeypatch):
+    bridge, _, _ = ready_host(host, monkeypatch)
+    tools_gate_met(bridge)
+    tunnel = "tunnel_" + "d" * 32
+    calls = []
+
+    def reconfigure(args):
+        assert args[-2:] == ["--connector-name-suffix", "Web Full Deck"]
+        path = bridge.paths.core_home / "config.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "mode": "full",
+                                    "tunnel": {"tunnelId": tunnel}}))
+        return 0, "", ""
+
+    def connector(*_):
+        calls.append(bridge.tunnel_ready())
+        return {"ok": len(calls) > 1}
+
+    monkeypatch.setattr(bridge, "_reconfigure_upstream", reconfigure)
+    monkeypatch.setattr(bridge, "connector_status", connector)
+    assert bridge.tools_enable(tunnel, connector_wait=1,
+                               connector_name_suffix="Web Full Deck")["enabled"]
+    assert len(calls) >= 2 and all(calls)
+
+
 def test_setup_keeps_an_enabled_tools_mode(host, monkeypatch):
     bridge, runner, _ = ready_host(host, monkeypatch, mode="full")
     monkeypatch.setattr(bridge, "configure_web_model",
@@ -1989,6 +2030,11 @@ def test_launch_migrates_before_new_launcher_can_upgrade_the_same_journals(host,
     bridge, runner, _ = host
     target = prepare_stale_runtime(bridge, monkeypatch)
     clean_preflight(monkeypatch, bridge)
+    tools_gate_met(bridge)
+    config = bridge.paths.core_home / "config.json"
+    runtime_key = bridge.paths.core_home / "secrets/tunnel-runtime-automatic.key"
+    config.write_text(json.dumps({**bridge.upstream_config(),
+                                  "tunnel": {"runtimeKeyFile": str(runtime_key)}}))
     (bridge.paths.app / bridge_module.LAUNCHER_BINARY).parent.mkdir(parents=True, exist_ok=True)
     (bridge.paths.app / bridge_module.LAUNCHER_BINARY).write_text("fixture")
     bridge.seed_codex_home()
@@ -2001,6 +2047,8 @@ def test_launch_migrates_before_new_launcher_can_upgrade_the_same_journals(host,
         if args[0] == "systemd-run" and "--wait" not in args:
             assert bridge.upstream_config()["releaseVersion"] == PINNED
             assert not bridge.runtime_migration_needed()
+            assert not runtime_key.exists()
+            assert (bridge.paths.runtime / "secrets" / runtime_key.name).read_text() == "runtime-key-material"
             runner.unit_active = True
         return original_run(args, **kwargs)
     monkeypatch.setattr(runner, "run", run)

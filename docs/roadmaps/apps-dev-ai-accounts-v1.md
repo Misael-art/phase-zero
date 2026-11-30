@@ -3611,3 +3611,17 @@ Arquivos em outro local ainda podem ser importados pela seleção manual.
 O download acima de 70 MB, o login, o vínculo do conector e o depósito
 da chave de uso do túnel continuam ações do operador. O Full mantém
 os gates de aprovações e do teste de ferramenta explícito.
+
+Na criação de um conector novo, o ChatGPT precisa inspecionar ferramentas
+com o túnel ativo. **Conectar Full** pode manter o túnel pronto por até
+cinco minutos enquanto o operador cadastra o conector com o nome previsto.
+Só confirma Full após verificar o vínculo. Se o prazo expira, restaura
+a configuração anterior. No CLI, use `tools enable --connector-wait 300
+--connector-name-suffix NOME`; o nome publicado começa por `Codex `.
+
+O runtime 6.1.14 copia a entrada da chave para `core-home/secrets`.
+O PhaseZero monta esse diretório a partir do tmpfs privado nas unidades
+de configuração e execução. Em cada inicialização Full, lê a chave do
+cofre e prepara somente a cópia em memória. Se o diretório persistente
+já contém segredos de uma ativação anterior, a ativação é recusada para
+revisão e rotação. A sessão normal do Codex tem seu próprio túnel e perfil.

@@ -1038,6 +1038,8 @@ def main(argv: list[str] | None = None) -> int:
     tools.add_argument("id")
     tools.add_argument("--action", choices=("status", "enable", "test", "disable"), default="status")
     tools.add_argument("--tunnel-id")
+    tools.add_argument("--connector-wait", type=int, default=0)
+    tools.add_argument("--connector-name-suffix")
     tools.add_argument("--acknowledge-turn", action="store_true")
     archive = sub.add_parser("web-archive")
     archive.add_argument("id")
@@ -1129,7 +1131,8 @@ def main(argv: list[str] | None = None) -> int:
             if args.action != "status":
                 manager.require_web_enabled(row)
             if args.action == "enable":
-                bridge.tools_enable(args.tunnel_id or None)
+                bridge.tools_enable(args.tunnel_id or None, connector_wait=args.connector_wait,
+                                    connector_name_suffix=args.connector_name_suffix or None)
             elif args.action == "disable":
                 bridge.tools_disable()
             proof = bridge.tools_test(args.acknowledge_turn) if args.action == "test" else None

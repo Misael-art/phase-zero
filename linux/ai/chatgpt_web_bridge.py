@@ -1494,7 +1494,11 @@ class Bridge:
         """Run the upstream CLI with the same path restrictions as the launcher unit."""
         env = self.upstream_env()
         command = ["systemd-run", "--user", "--wait", "--collect", "--quiet", "--pipe"]
-        for prop in self.hardening_properties():
+        properties = self.hardening_properties()
+        if (args[:1] == ["setup"] and "--full" in args
+                or args[:1] == ["doctor"] and (self.upstream_config() or {}).get("mode") == "full"):
+            properties.append(self.tunnel_secrets_mount())
+        for prop in properties:
             command += ["-p", prop]
         for name in ("CODEX_HOME", "CODEX_CHATGPT_WEB_HOME", "CODEX_WEB_GPT_LAUNCHER_DATA_DIR"):
             command.append(f"--setenv={name}={env[name]}")
@@ -2329,7 +2333,21 @@ class Bridge:
         command = ["systemd-run", "--user", "--collect", "--quiet", f"--unit={self.paths.unit_name}",
                    "--description=PhaseZero ChatGPT Web launcher (experimental)",
                    "-p", "KillMode=mixed", "-p", "TimeoutStopSec=45", "-p", "Restart=no"]
-        for prop in self.hardening_properties():
+        properties = self.hardening_properties()
+        config = self.upstream_config() or {}
+        if config.get("mode") == "full":
+            properties.append(self.tunnel_secrets_mount())
+            filename = ("tunnel-runtime-zero-risk.key" if config.get("browserInteractionMode") == "manual"
+                        else "tunnel-runtime-automatic.key")
+            expected = self.paths.core_home / "secrets" / filename
+            if (config.get("tunnel") or {}).get("runtimeKeyFile") != str(expected):
+                raise BridgeError("referência da chave Full fora do diretório gerenciado",
+                                  "runtime-key-path")
+            self.require_tools_ready(state, need_broker=False)
+            self.key_stage_unchecked(state, target=self.paths.runtime / "secrets" / filename)
+        else:
+            self.clear_tunnel_secrets()
+        for prop in properties:
             command += ["-p", prop]
         passthrough = ("CODEX_HOME", "CODEX_CHATGPT_WEB_HOME", "CODEX_WEB_GPT_LAUNCHER_DATA_DIR",
                        "DISPLAY", "WAYLAND_DISPLAY", "XDG_RUNTIME_DIR", "XDG_SESSION_TYPE",
@@ -2381,6 +2399,7 @@ class Bridge:
             raise BridgeError(f"launcher não encerrou: {(err or out).strip()[:300]}", "stop-failed")
         if self.runner.port_in_use(self.paths.port):
             raise BridgeError(f"porta {self.paths.port} ainda ocupada após encerrar", "port-residual")
+        self.clear_tunnel_secrets()
         return {"launcher": "stopped", "residualPort": False}
 
     # ---- route -----------------------------------------------------------
@@ -3583,15 +3602,48 @@ class Bridge:
         return self.key_status(state)
 
     def key_stage(self) -> dict[str, Any]:
-        """Materialise the key on tmpfs for the launcher's file import only."""
+        """Materialise the key on tmpfs for a managed setup."""
         state = self.load_state()
         self.require_tools_ready(state, need_broker=False)
         return {"path": self.key_stage_unchecked(state), "mode": "0600",
-                "next": "Importe pelo launcher (cópia de arquivo) e rode `tunnel key unstage`."}
+                "next": "Use `tools enable` para montar os segredos do launcher em tmpfs."}
 
-    def key_stage_unchecked(self, state: dict[str, Any]) -> str:
-        if not self.paths.runtime:
-            raise BridgeError("XDG_RUNTIME_DIR ausente; sem local temporário privado", "no-runtime-dir")
+    def tunnel_runtime_dir(self) -> Path:
+        directory = self.paths.runtime
+        if directory is None or directory.is_symlink() or mount_fs_type(directory) != "tmpfs":
+            raise BridgeError("o Full exige um diretório privado em tmpfs no XDG_RUNTIME_DIR",
+                              "no-runtime-dir")
+        private_dir(directory)
+        if directory.stat().st_uid != os.getuid() or not enforces_permissions(directory):
+            raise BridgeError("diretório temporário não aplica permissões", "runtime-perms")
+        return directory
+
+    def tunnel_secrets_mount(self) -> str:
+        """Upstream copies the input; redirect its output directory to tmpfs too."""
+        source = self.tunnel_runtime_dir() / "secrets"
+        target = self.paths.core_home / "secrets"
+        if any(path.is_symlink() or (path.exists() and not path.is_dir()) for path in (source, target)):
+            raise BridgeError("diretório de segredos redirecionado; ativação recusada", "runtime-key-path")
+        if target.is_dir() and any(target.iterdir()):
+            raise BridgeError("segredos existentes em disco; revise e revogue a chave antiga antes de ativar Full",
+                              "runtime-key-on-disk")
+        if any(c.isspace() or c in ':"\\' for c in str(source) + str(target)):
+            raise BridgeError("caminho dos segredos incompatível com a montagem isolada", "runtime-key-path")
+        private_dir(source)
+        private_dir(target)
+        return f"BindPaths={source}:{target}"
+
+    def clear_tunnel_secrets(self) -> None:
+        if self.paths.runtime is None:
+            return
+        directory = self.paths.runtime / "secrets"
+        if directory.is_symlink() or not directory.is_dir() or mount_fs_type(directory) != "tmpfs":
+            return
+        for name in ("tunnel-runtime-automatic.key", "tunnel-runtime-zero-risk.key"):
+            (directory / name).unlink(missing_ok=True)
+
+    def key_stage_unchecked(self, state: dict[str, Any], *, target: Path | None = None) -> str:
+        directory = self.tunnel_runtime_dir()
         module = load_sibling("secret_store")
         try:
             secret = self.secret_store().lookup(state["runtimeKey"]["ref"])
@@ -3599,10 +3651,7 @@ class Bridge:
             raise BridgeError(f"cofre do sistema indisponível: {error}", "secret-store") from None
         if not secret:
             raise BridgeError("chave não encontrada no cofre", "key-missing")
-        private_dir(self.paths.runtime)
-        if not enforces_permissions(self.paths.runtime):
-            raise BridgeError("diretório temporário não aplica permissões", "runtime-perms")
-        target = self.paths.runtime / "runtime-key"
+        target = target or directory / "runtime-key"
         atomic_write(target, secret.encode())
         return str(target)
 
@@ -3610,6 +3659,9 @@ class Bridge:
         target = self.paths.runtime / "runtime-key" if self.paths.runtime else None
         if not target or not target.exists():
             return {"staged": False}
+        if target.is_symlink() or not target.is_file() or mount_fs_type(target) != "tmpfs":
+            raise BridgeError("arquivo temporário de chave fora do diretório protegido",
+                              "runtime-key-path")
         size = target.stat().st_size
         with target.open("r+b") as handle:
             handle.write(b"\0" * size)
@@ -3630,6 +3682,8 @@ class Bridge:
             except module.SecretStoreUnavailable as error:
                 raise BridgeError(f"cofre do sistema indisponível: {error}", "secret-store") from None
         upstream_copy = None
+        if not self.launcher_active():
+            self.clear_tunnel_secrets()
         config = self.upstream_config() or {}
         for tunnel_key in ("automaticTunnel", "manualTunnel", "tunnel"):
             candidate = (config.get(tunnel_key) or {}).get("runtimeKeyFile")
@@ -3801,11 +3855,11 @@ class Bridge:
                 atomic_write(target, (folder / name).read_bytes())
         self.restart_launcher()
 
-    def tools_enable(self, tunnel_id: str | None = None) -> dict[str, Any]:
+    def tools_enable(self, tunnel_id: str | None = None, *, connector_wait: int = 0,
+                     connector_name_suffix: str | None = None) -> dict[str, Any]:
         """Switch the isolated launcher to Full, verify tunnel and connector, or roll back.
 
-        Preserve the profile's sandbox. The runtime key is staged on tmpfs
-        only for the duration of upstream's setup.
+        Preserve the profile's sandbox and keep both runtime key files on tmpfs.
         """
         state = self.load_state()
         self.require_tools_ready(state, need_broker=False)
@@ -3813,6 +3867,12 @@ class Bridge:
             raise BridgeError(FULL_RUNTIME_BLOCKER, "full-runtime")
         if tunnel_id is not None and not TUNNEL_ID.fullmatch(tunnel_id):
             raise BridgeError("tunnel id inválido (esperado tunnel_…)", "usage")
+        if not 0 <= connector_wait <= 300:
+            raise BridgeError("tempo de espera do conector deve ficar entre 0 e 300 segundos", "usage")
+        if connector_name_suffix is not None and (
+                not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _-]{0,73}", connector_name_suffix)
+                or connector_name_suffix != connector_name_suffix.strip()):
+            raise BridgeError("sufixo do conector inválido", "usage")
         tunnel = tunnel_id or self.tunnel_id(state)
         if not tunnel:
             raise BridgeError("informe o túnel uma vez: `tools enable --tunnel-id tunnel_…` "
@@ -3831,10 +3891,12 @@ class Bridge:
                     "connector": self.connector_status(), "sandbox": self.sandbox_status()}
         backup = self._snapshot_configs("tools-enable")
         staged = self.key_stage_unchecked(state)
+        args = ["--full", "--tunnel-id", tunnel, "--runtime-key-file", staged]
+        if connector_name_suffix:
+            args += ["--connector-name-suffix", connector_name_suffix]
         try:
-            code, out, err = self._reconfigure_upstream(
-                ["--full", "--tunnel-id", tunnel, "--runtime-key-file", staged])
-        except BridgeError:
+            code, out, err = self._reconfigure_upstream(args)
+        except (BridgeError, KeyboardInterrupt):
             self.key_unstage()
             self._restore_configs(backup)
             raise
@@ -3852,6 +3914,19 @@ class Bridge:
             except BridgeError as error:
                 problem = str(error)
         connector = self.connector_status(tunnel) if not problem else {}
+        if not problem and connector.get("ok") is not True and connector_wait:
+            name = config.get("appName") or "Codex"
+            message = f"Túnel pronto. Vincule o conector {name} no ChatGPT e mantenha aprovação por ação."
+            self.runner.notify(NOTIFY_TITLE + " — conector pendente", message)
+            try:
+                self._wait(lambda: self.connector_status(tunnel).get("ok") is True, connector_wait,
+                           "o conector não ficou pronto no prazo", "connector-timeout")
+                connector = self.connector_status(tunnel)
+            except BridgeError as error:
+                problem = str(error)
+            except KeyboardInterrupt:
+                self._restore_configs(backup)
+                raise
         if not problem and connector.get("ok") is not True:
             problem = f"conector: {connector.get('detail')}"
         if not problem and not self.route_verify()["ok"]:
@@ -4331,6 +4406,9 @@ def build_parser() -> argparse.ArgumentParser:
     tools = sub.add_parser("tools", help="ferramentas pelo conector e sandbox do perfil")
     tools.add_argument("action", choices=("status", "check", "enable", "disable", "test"))
     tools.add_argument("--tunnel-id", help="túnel OpenAI (só na primeira ativação)")
+    tools.add_argument("--connector-wait", type=int, default=0,
+                       help="tempo em segundos para cadastrar o conector com o túnel ativo (até 300)")
+    tools.add_argument("--connector-name-suffix", help="parte do nome do conector após 'Codex '")
     tools.add_argument("--acknowledge-turn", action="store_true", help="autoriza 1 turno para o teste")
     codex = sub.add_parser("codex")
     codex.add_argument("args", nargs=argparse.REMAINDER)
@@ -4423,7 +4501,8 @@ def dispatch(bridge: Bridge, args: argparse.Namespace) -> Any:
                 else bridge.sandbox_set(args.action))
     if command == "tools":
         if args.action == "enable":
-            return bridge.tools_enable(args.tunnel_id)
+            return bridge.tools_enable(args.tunnel_id, connector_wait=args.connector_wait,
+                                       connector_name_suffix=args.connector_name_suffix)
         if args.action == "disable":
             return bridge.tools_disable()
         if args.action == "test":

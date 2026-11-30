@@ -246,14 +246,19 @@ class CodexProfilesPanel(QWidget):
                    ), guide="Confirme as permissões vistas na conta e no workspace do ChatGPT.",
                    links=(("Permissões MCP", PLAN_SOURCE),), impact="Registra as permissões informadas nesta conta.")
             action("Guardar chave do túnel", "codexProfileWebKey", ("terminal", profile, "--task", "web-key"))
-            action("Conectar Full", "codexProfileWebToolsEnable", (*tools, "--action", "enable", "--tunnel-id", "{input}"),
+            action("Conectar Full", "codexProfileWebToolsEnable",
+                   (*tools, "--action", "enable", "--tunnel-id", "{input}",
+                    "--connector-name-suffix", "{suffix}", "--connector-wait", "300"),
                    mutable=True, preview=connection,
-                   parameters=(ActionParameter("input", "ID do túnel OpenAI", required=False, placeholder="tunnel_…"),),
-                   guide="Crie o túnel e o conector na conta ChatGPT. Informe o ID na primeira conexão. "
-                         "Guarde a chave Read + Use no cofre pelo passo anterior.",
+                   parameters=(ActionParameter("input", "ID do túnel OpenAI", required=False, placeholder="tunnel_…"),
+                               ActionParameter("suffix", "Nome do conector depois de Codex", required=False,
+                                               default="Web Full" if profile == "current" else f"Web {profile}")),
+                   guide="Crie o túnel e guarde a chave Read + Use no cofre. Informe o ID na primeira conexão. "
+                         "Quando aparecer Túnel pronto, cadastre o conector no ChatGPT com o nome indicado. "
+                         "O PhaseZero aguarda a conexão por até cinco minutos.",
                    links=(("Criar túnel na OpenAI", "https://platform.openai.com/settings/organization/tunnels"),
                           ("Configurar conector no ChatGPT", "https://chatgpt.com/#settings/Plugins")),
-                   impact="Conecta ferramentas desta conta com o sandbox e as aprovações do perfil.", timeout=600)
+                   impact="Conecta ferramentas desta conta com o sandbox e as aprovações do perfil.", timeout=960)
             action("Testar ferramenta", "codexProfileWebToolsTest", (*tools, "--action", "test", "--acknowledge-turn"),
                    mutable=True, enabled=web["mode"] == "full", preview=connection,
                    impact="Usa um turno da conta para ler um arquivo descartável e comprovar a chamada de ferramenta.",
