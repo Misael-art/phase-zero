@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..command_runner import CommandRunner
-from ..models import ActionSpec
+from ..models import ActionParameter, ActionSpec
 from ..widgets import SectionHeader, themed_icon
 from .antigravity import CONFIGURE_ID as ANTIGRAVITY_CONFIGURE_ID, INSTALL_ID as ANTIGRAVITY_INSTALL_ID
 from .antigravity import STATUS_ID as ANTIGRAVITY_STATUS_ID
@@ -102,29 +102,29 @@ _BRIDGE_ARGS = ("ai", "chatgpt-web")
 _BRIDGE_STAGES = {
     "opted-in": "aceito, ainda não instalado",
     "package-verified": "instalado, ainda não configurado",
+    "package-present": "pacote presente, integridade a conferir",
     "launcher-configured": "configurado, mas desligado",
     "web-model": "modelo Web ativo (sem ferramentas locais)",
     "tools-experimental": "modelo Web com ferramentas (experimental)",
 }
 _BRIDGE_BUTTONS = (
     # object name, label, command, mutable, what changes
-    ("chatgptWebOpen", "Abrir Web", ("desktop",), False, ""),
+    ("chatgptWebOpen", "Abrir Full", ("desktop",), False, ""),
     ("chatgptWebSetup", "Preparar ou reparar", ("setup", "--login-wait", "0"), True,
-     "Inicia o launcher isolado e o bridge local e religa a rota no perfil dedicado. "
-     "O ~/.codex do seu Codex normal não é alterado."),
+     "Prepara Full no perfil dedicado. Para importar o pacote ou fazer login, use Contas Codex."),
     ("chatgptWebTools", "Ver requisitos", ("tools", "status"), False, ""),
     ("chatgptWebToolsOn", "Ligar ferramentas", ("tools", "enable"), True,
      "Troca o launcher isolado para o modo com ferramentas, confere túnel e conector e "
-     "volta sozinho ao modo Web se algo falhar. O Codex segue no sandbox somente leitura."),
+     "restaura a configuração anterior se algo falhar. Usa o sandbox do perfil."),
     ("chatgptWebToolsOff", "Desligar ferramentas", ("tools", "disable"), True,
      "Volta ao modo Web e encerra o túnel. O ~/.codex do seu Codex normal não é alterado."),
     ("chatgptWebSmoke", "Testar modelo (1 mensagem)", ("smoke",), True,
      "Envia um turno real pelo bridge. Gasta uma mensagem da sua conta ChatGPT."),
-    ("chatgptWebUpdate", "Atualizar app", ("update",), True,
-     "Baixa a versão mais nova do Codex Web GPT, confere o SHA-256 publicado na release, "
-     "migra a integração e religa o launcher isolado. Feche somente o Codex do perfil Web "
-     "antes; login e preferências são mantidos. Se uma atualização ficou incompleta, "
-     "conclui com o pacote local já conferido; clique novamente para retomar."),
+    ("chatgptWebToolProbe", "Testar ferramenta", ("tools", "test", "--acknowledge-turn"), True,
+     "Usa um turno da conta para ler um arquivo descartável e comprovar a chamada de ferramenta."),
+    ("chatgptWebUpdate", "Atualizar app", ("update", "--package", "{input}"), True,
+     "Importa o AppImage selecionado, confere o SHA-256 e migra a integração. "
+     "Feche o Codex do perfil Web antes. Para retomar após a importação, deixe o campo vazio."),
     ("chatgptWebDisable", "Desligar", ("disable",), True,
      "Restaura a rota do perfil dedicado e encerra o launcher. O ~/.codex do seu Codex "
      "normal não é alterado; o login do ChatGPT no launcher é mantido."),
@@ -916,15 +916,22 @@ class AiDevPage(BasePage):
         actions.setHorizontalSpacing(8)
         actions.setVerticalSpacing(8)
         for index, (name, label, command, mutable, impact) in enumerate(_BRIDGE_BUTTONS):
+            updating = name == "chatgptWebUpdate"
             action = ActionSpec(
                 id="private.chatgpt-web." + "-".join(part for part in command
-                                                     if not part.startswith("-")
+                                                     if not part.startswith(("-", "{"))
                                                      and not part.isdigit()),
                 category="IA & Dev",
                 title=f"ChatGPT Web no Codex — {label}", description=impact or label,
                 args=(*_BRIDGE_ARGS, *command), icon="applications-development",
-                mutable=mutable, preview_args=(*_BRIDGE_ARGS, "status") if mutable else None,
+                mutable=mutable, preview_args=(
+                    (*_BRIDGE_ARGS, "update", "--check") if updating else
+                    (*_BRIDGE_ARGS, "status", "--summary") if mutable else None),
                 preview_kind_override="state" if mutable else "", impact=impact,
+                parameters=(ActionParameter("input", "AppImage baixado", "file", required=False),)
+                if updating else (),
+                links=(("Releases do Codex Web GPT",
+                        "https://github.com/miuuyy/codex-chatgpt-web/releases/latest"),) if updating else (),
                 visibility="advanced", timeout_s=600 if mutable else 0,
             )
             button = QPushButton(label)
@@ -969,10 +976,11 @@ class AiDevPage(BasePage):
                    else " pela preferência desta conta.")
                 + " Ajuste em Contas e conexões → Contas Codex.")
         starting = {"chatgptWebOpen", "chatgptWebSetup", "chatgptWebToolsOn",
-                    "chatgptWebSmoke", "chatgptWebUpdate"}
+                    "chatgptWebSmoke", "chatgptWebToolProbe", "chatgptWebUpdate"}
         for name, button in self._bridge_buttons.items():
             button.setEnabled(not running and (enabled or name not in starting)
-                              and (name != "chatgptWebOpen" or self._bridge_ready))
+                              and (name != "chatgptWebOpen" or self._bridge_ready)
+                              and (name != "chatgptWebToolProbe" or getattr(self, "_bridge_full", False)))
             if not enabled and name in starting:
                 button.setToolTip("Codex Web desabilitado nesta conta. Padrão automático habilita "
                                   "Pro/Pro Lite; ajuste Acesso Web em Contas e conexões → Contas Codex.")
@@ -988,7 +996,12 @@ class AiDevPage(BasePage):
         label = _BRIDGE_STAGES.get(stage, stage or "estado desconhecido")
         running = bool(node("launcher").get("active") and node("route").get("active")
                        and payload.get("daemonListening"))
-        self._bridge_ready = running
+        wants_full = payload.get("desiredMode", "full") == "full"
+        self._bridge_full = bool(running and payload.get("upstreamMode") == "full"
+                                 and node("toolsGate").get("ready"))
+        self._bridge_ready = self._bridge_full if wants_full else bool(
+            running and payload.get("upstreamMode") == "browser-only")
+        self._bridge_buttons["chatgptWebOpen"].setText("Abrir Full" if wants_full else "Abrir somente Web")
         self._bridge_buttons["chatgptWebSetup"].setText(
             "Reparar" if running else "Preparar ou reparar")
         login = {"enabled": "inicia com o login", "off": "início no login desligado",
@@ -998,9 +1011,10 @@ class AiDevPage(BasePage):
             self._set_bridge_state(
                 "● Atenção: o ~/.codex do seu Codex normal aponta para um bridge local. "
                 "A ponte nunca faz isso; confira a configuração.", "error")
-        elif running and payload.get("upstreamMode") == "full":
-            self._set_bridge_state("● Web ativo — ferramentas em verificação"
-                                   + (f"; {login}" if login else ""), "warning")
+        elif self._bridge_full:
+            self._set_bridge_state("● Full conectado" + (f" · {login}" if login else ""), "success")
+        elif running and wants_full:
+            self._set_bridge_state("● Transporte Web ativo · Full pendente", "warning")
         elif running:
             self._set_bridge_state(f"● Pronto — {label}" + (f"; {login}" if login else ""),
                                    "success")
@@ -1041,8 +1055,12 @@ class AiDevPage(BasePage):
             elif gate_detail:
                 self.bridge_tools.setText(f"Com ferramentas: bloqueado — {gate_detail}.")
             else:
-                self.bridge_tools.setText("Com ferramentas: conexão ativa. Acesso ao host respeita "
-                                          "sandbox e aprovações do perfil. Abrir já usa este modo.")
+                sandbox = node("toolsGate").get("sandbox") or {}
+                test = node("lastToolTest")
+                self.bridge_tools.setText(f"Sandbox {sandbox.get('effectiveSandbox') or 'a verificar'} · "
+                                          f"aprovação {sandbox.get('effectiveApproval') or 'a verificar'}. "
+                                          + ("Leitura de ferramenta confirmada." if test.get("ok") else
+                                             "Execução de ferramenta a testar."))
         elif isinstance(blockers, list) and blockers:
             self.bridge_tools.setText(f"Com ferramentas: bloqueado — {blockers[0]}.")
         elif gate_id == "plan-full":
@@ -1137,7 +1155,7 @@ class AiDevPage(BasePage):
             self.status_loader.fetch(_DESKTOP_STATUS_ID, ["ai", "desktop", "status"])
         self.bridge_card.setVisible(_bridge_opted_in())
         if not self.bridge_card.isHidden() and not self.status_loader.running(_BRIDGE_STATUS_ID):
-            self.status_loader.fetch(_BRIDGE_STATUS_ID, [*_BRIDGE_ARGS, "--json", "status"])
+            self.status_loader.fetch(_BRIDGE_STATUS_ID, [*_BRIDGE_ARGS, "--json", "status", "--summary"])
 
     def _set_state(self, state: str) -> None:
         self.state_label.setProperty("state", state)

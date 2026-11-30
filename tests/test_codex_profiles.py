@@ -192,9 +192,6 @@ def test_shortcuts_quote_paths_and_preserve_identity_through_archive_restore(man
 
 def test_absent_web_archive_never_downloads_or_uses_default_session(manager):
     row = manager.add("B")
-    with patch("urllib.request.urlopen", side_effect=AssertionError("unexpected download")):
-        with pytest.raises(ProfileError, match="Download manual"):
-            manager.prepare_web_package(row["id"])
     assert not manager.bridge(row).paths.launcher_data.exists()
     bridge = manager.bridge(row)
     bridge.opt_in({"experimental", "unofficial", "unsigned", "same-user-boundary", "no-quota-promise"})
@@ -298,17 +295,17 @@ def test_web_open_restarts_only_its_saved_bridge_after_logout_or_reboot(manager)
     bridge.opt_in({"experimental", "unofficial", "unsigned", "same-user-boundary", "no-quota-promise"})
     calls = []
     with patch.object(manager, "bridge", return_value=bridge), \
-         patch.object(manager, "prepare_web_package", side_effect=lambda profile_id: calls.append(profile_id)), \
          patch.object(manager, "check_desktop_socket_path"), \
-         patch.object(manager, "desktop_profiles_supported", return_value=True), \
+         patch.object(bridge, "require_surface"), \
+         patch.object(bridge, "upstream_config", return_value={"mode": "full"}), \
          patch.object(bridge, "launcher_active", return_value=False), \
          patch.object(bridge, "setup", side_effect=lambda **kw: calls.append(kw)), \
          patch.object(bridge, "tools_enable") as enable, \
          patch.object(bridge, "desktop", return_value={"desktop": "started"}) as desktop:
         assert manager.launch(row["id"], "web") == {"desktop": "started"}
-        enable.assert_called_once_with()
+        enable.assert_not_called()
         desktop.assert_called_once_with("tools")
-    assert calls == [row["id"], {"login_wait": 0}]
+    assert calls == [{"login_wait": 0}]
 
 
 @pytest.mark.parametrize("plan,until,enabled", [
@@ -365,14 +362,16 @@ def test_web_never_silently_opens_without_host_tools(manager):
     with patch.object(manager, "bridge", return_value=bridge), \
          patch.object(manager, "prepare_native"), \
          patch.object(manager, "check_desktop_socket_path"), \
-         patch.object(manager, "desktop_profiles_supported", return_value=True), \
+         patch.object(bridge, "require_surface", return_value="/usr/bin/codex-desktop"), \
          patch.object(bridge, "launcher_active", return_value=True), \
          patch.object(bridge.runner, "port_in_use", return_value=True), \
-         patch.object(bridge, "tools_enable", side_effect=BridgeError("missing permission", "tools-blocked")), \
-         patch.object(bridge, "desktop") as desktop:
+         patch.object(bridge, "tools_enable") as enable, \
+         patch.object(bridge, "require_full_connection", side_effect=BridgeError("missing permission", "tools-blocked")), \
+         patch.object(bridge.runner, "spawn") as spawn:
         with pytest.raises(BridgeError, match="missing permission"):
             manager.launch(row["id"], "web")
-        desktop.assert_not_called()
+        enable.assert_not_called()
+        spawn.assert_not_called()
 
 
 def test_every_web_colour_is_unique_across_native_and_web_windows(manager):

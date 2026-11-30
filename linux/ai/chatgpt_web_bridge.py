@@ -59,6 +59,7 @@ import json
 import os
 import platform
 import re
+import secrets
 import shutil
 import shlex
 import signal
@@ -175,11 +176,12 @@ PLAN_MCP_CAPABILITY = {
     "go": "none",
     "plus": "none",
     "pro": "write-unverified",
+    "prolite": "none",
     "business": "write-beta",
     "enterprise": "write-beta",
     "edu": "write-beta",
 }
-PLAN_LABELS = {"free": "Free", "go": "Go", "plus": "Plus", "pro": "Pro", "business": "Business",
+PLAN_LABELS = {"free": "Free", "go": "Go", "plus": "Plus", "pro": "Pro", "prolite": "Pro Lite", "business": "Business",
                "enterprise": "Enterprise", "edu": "Edu"}
 PLAN_SOURCE = "https://developers.openai.com/api/docs/guides/custom-mcp-server"
 ELIGIBILITY_MAX_AGE_DAYS = 30
@@ -230,6 +232,8 @@ PERSONAL_BROWSER_DIRS = (
     ".librewolf", ".zen", ".var/app",
 )
 DISK_MARGIN_BYTES = 1024 * 1024 * 1024
+MANUAL_DOWNLOAD_BYTES = 70_000_000
+DEFAULT_WEB_MODE = "full"
 LAUNCHER_BINARY = "codex-web-gpt-launcher"
 LAUNCH_SETTLE_SECONDS = 8
 # Written by the upstream launcher itself ("Launch at login", on by default).
@@ -891,7 +895,8 @@ class Runner:
                 pages = json.loads(resp.read())
             target = next(page["webSocketDebuggerUrl"] for page in pages
                           if page.get("type") == "page"
-                          and str(page.get("url", "")).startswith("https://chatgpt.com"))
+                          and urllib.parse.urlsplit(str(page.get("url", ""))).netloc == "chatgpt.com"
+                          and str(page.get("url", "")).startswith("https://"))
             value = cdp_evaluate(target, script, CONNECTOR_CHECK_TIMEOUT)
         except (OSError, ValueError, StopIteration, KeyError, urllib.error.URLError) as error:
             return {"ok": None, "detail": f"sessão do launcher inacessível: {error}"}
@@ -1135,8 +1140,9 @@ class Paths:
         self.descriptor = self.core_home / "runtime" / "launcher-browser.json"
         self.launcher_state = self.launcher_data / "launcher-state.json"
 
-    def package(self, asset: dict[str, Any]) -> Path:
-        return self.packages / asset["name"]
+    def package(self, asset: dict[str, Any], version: str | None = None) -> Path:
+        directory = self.root / "packages" / version if version else self.packages
+        return directory / asset["name"]
 
 
 class Bridge:
@@ -1189,9 +1195,28 @@ class Bridge:
             raise BridgeError(f"plataforma {key} sem adaptador neste manager", "unsupported-platform")
         return PIN["assets"][key]
 
-    def asset_url(self, asset: dict[str, Any]) -> str:
+    def asset_url(self, asset: dict[str, Any], version: str | None = None) -> str:
+        tag = f"v{version}" if version else PIN["tag"]
         return (f"https://github.com/{PIN['repository']}/releases/download/"
-                f"{PIN['tag']}/{asset['name']}")
+                f"{tag}/{asset['name']}")
+
+    def package_plan(self, asset: dict[str, Any], version: str | None = None) -> dict[str, Any]:
+        return {"version": version or PIN["version"], "url": self.asset_url(asset, version),
+                "size": asset["size"], "sha256": asset["sha256"],
+                "destination": str(self.paths.package(asset, version)), "manual": self.manual_download(asset)}
+
+    def manual_download(self, asset: dict[str, Any]) -> bool:
+        return bool(asset["size"] > MANUAL_DOWNLOAD_BYTES or self.paths.instance
+                    or self.env.get("PZ_CHATGPT_WEB_NO_DOWNLOAD") == "1")
+
+    def manual_download_error(self, asset: dict[str, Any], version: str | None = None,
+                              command: str = "import-package ARQUIVO") -> BridgeError:
+        plan = self.package_plan(asset, version)
+        return BridgeError(
+            f"Download manual necessário ({plan['size']} bytes): {plan['url']}\n"
+            f"SHA-256 {plan['sha256']} · destino gerenciado {plan['destination']}\n"
+            f"Selecione o arquivo baixado ou rode `pz ai chatgpt-web {command}`.",
+            "manual-download")
 
     def upstream_env(self) -> dict[str, str]:
         env = dict(self.env)
@@ -1204,18 +1229,29 @@ class Bridge:
 
     # ---- observation -----------------------------------------------------
 
-    def package_state(self) -> dict[str, Any]:
+    def package_state(self, *, verify: bool = True) -> dict[str, Any]:
         try:
             asset = self.asset()
         except BridgeError as error:
             return {"state": "unsupported", "detail": str(error)}
         path = self.paths.package(asset)
-        if not path.exists():
-            return {"state": "absent", "path": str(path)}
-        if path.stat().st_size != asset["size"] or sha256_file(path) != asset["sha256"]:
+        if path.is_symlink():
             return {"state": "mismatch", "path": str(path)}
+        if not path.is_file():
+            return {"state": "absent", "path": str(path)}
+        if path.stat().st_size != asset["size"]:
+            return {"state": "mismatch", "path": str(path)}
+        if not verify:
+            recorded = self.load_state().get("unpacked") or {}
+            return {"state": "present-unchecked", "path": str(path),
+                    "lastVerifiedAt": recorded.get("at") if
+                    recorded.get("imageSha256") == asset["sha256"] else None}
+        if sha256_file(path) != asset["sha256"]:
+            return {"state": "mismatch", "path": str(path)}
+        recorded = self.load_state().get("unpacked") or {}
         return {"state": "verified", "path": str(path), "sha256": asset["sha256"],
-                "unpacked": self.unpacked_state()}
+                "unpacked": (self.unpacked_state() if recorded.get("imageSha256") == asset["sha256"]
+                             else "absent")}
 
     def unpacked_state(self) -> str:
         record = self.load_state().get("unpacked")
@@ -1749,7 +1785,7 @@ class Bridge:
                 "storedAt": record.get("storedAt"), "rotateBy": record.get("rotateBy"),
                 "staged": staged, "requiredPermission": "Tunnels Read + Use"}
 
-    def preflight(self) -> dict[str, Any]:
+    def preflight(self, target: str = "bridge") -> dict[str, Any]:
         checks: list[dict[str, Any]] = []
 
         def add(check_id: str, ok: bool | None, detail: str) -> None:
@@ -1772,6 +1808,15 @@ class Bridge:
             add("disk", None, str(error))
         for tool in ("systemctl", "systemd-run", "unsquashfs"):
             add(f"tool-{tool}", shutil.which(tool, path=self.env.get("PATH")) is not None, tool)
+        if target == "cli":
+            add("codex-cli", self.executable("codex") is not None,
+                "Codex CLI · pz ai setup codex")
+        elif target == "desktop":
+            add("codex-desktop", self.executable(DESKTOP_COMMAND) is not None,
+                "Launcher compatível codex-desktop · pz ai desktop status")
+            if self.paths.instance:
+                add("desktop-isolation", desktop_profiles_supported(),
+                    "Launcher com suporte a CODEX_HOME e instância Electron dedicada")
         active = self.launcher_active()
         busy = self.runner.port_in_use(self.paths.port)
         add("port", active or not busy,
@@ -1793,19 +1838,21 @@ class Bridge:
         return {"checks": checks,
                 "blocked": [c["id"] for c in checks if c["status"] == "blocked"]}
 
-    def status(self) -> dict[str, Any]:
+    def status(self, *, summary: bool = False) -> dict[str, Any]:
         state = self.load_state()
         config = self.upstream_config()
         mode = (config or {}).get("mode")
         route = self.route_status() if config else {"installed": False, "active": False}
-        package = self.package_state()
+        package = self.package_state(verify=False) if summary else self.package_state()
         active = self.launcher_active()
         if not state.get("optIn"):
             stage = "off"
-        elif package["state"] != "verified" or package["unpacked"] != "verified":
+        elif not summary and (package["state"] != "verified" or package["unpacked"] != "verified"):
+            stage = "opted-in"
+        elif summary and not config and package["state"] != "present-unchecked":
             stage = "opted-in"
         elif not config:
-            stage = "package-verified"
+            stage = "package-present" if summary else "package-verified"
         elif not route.get("active"):
             stage = "launcher-configured"
         else:
@@ -1817,6 +1864,8 @@ class Bridge:
                                              "hardening": state.get("hardening"),
                                              "composerCompat": self.compat_active()},
             "upstreamMode": mode,
+            "desiredMode": state.get("desiredMode", DEFAULT_WEB_MODE),
+            "integrityChecked": not summary,
             "autoApproveToolCalls": bool((config or {}).get("autoApproveToolCalls")),
             "route": route, "codexHome": str(self.paths.codex_home),
             "liveCodexRouteTouched": self.live_route_touched(),
@@ -1825,32 +1874,35 @@ class Bridge:
             "daemonListening": self.runner.port_in_use(self.paths.port),
             "eligibility": self.eligibility(state), "runtimeKey": self.key_status(state),
             "toolsGate": self.tools_steps() if state.get("optIn") else None,
-            "lastSmoke": state.get("lastSmoke"), "autostart": self.autostart_status(),
+            "lastSmoke": state.get("lastSmoke"), "lastToolTest": self.last_tool_test(state),
+            "autostart": self.autostart_status(),
             "lockedCapabilities": LOCKED_CAPABILITIES, "pendingGates": list(PENDING_GATES),
             "usageMeter": "local-estimate-not-official-quota",
         }
 
-    def plan(self) -> dict[str, Any]:
+    def plan(self, target: str = "bridge") -> dict[str, Any]:
         return {
             "product": PRODUCT_ID, "experimental": True, "pin": PIN,
+            "defaultMode": DEFAULT_WEB_MODE, "target": target,
+            "package": self.package_plan(self.asset()) if self.platform_key() == "linux-x86_64" else None,
             "channels": {
                 "inference": "Codex -> bridge local -> sessão própria do ChatGPT Web",
                 "localTools": "chamada MCP -> túnel de saída -> broker local -> ferramentas "
                               "do turno Codex (escopo, sandbox e aprovações)",
             },
             "modes": [
-                {"id": "web-model", "tools": False, "offeredFirst": True,
+                {"id": "web-model", "tools": False, "offeredFirst": False,
                  "requires": ["opt-in", "pacote verificado e desempacotado",
                               "login no launcher"]},
-                {"id": "tools-experimental", "tools": True, "offeredFirst": False,
+                {"id": "tools-experimental", "tools": True, "offeredFirst": True,
                  "requires": ["web-model funcionando", "elegibilidade registrada",
                               "túnel e conector criados pelo operador", "chave Read + Use no cofre",
                               "broker verificado"],
-                 "limits": ["sandbox read-only", "sem aprovação automática",
+                 "limits": ["sandbox conforme o perfil", "sem aprovação automática",
                             "sem Allow all actions"]},
             ],
             "warnings": list(WARNINGS), "lockedCapabilities": LOCKED_CAPABILITIES,
-            "pendingGates": list(PENDING_GATES), "preflight": self.preflight(),
+            "pendingGates": list(PENDING_GATES), "preflight": self.preflight(target),
             "paths": {"root": str(self.paths.root), "codexHome": str(self.paths.codex_home)},
         }
 
@@ -1890,23 +1942,81 @@ class Bridge:
 
     # ---- package ---------------------------------------------------------
 
+    def executable(self, name: str) -> str | None:
+        return shutil.which(name, path=self.env.get("PATH"))
+
+    def package_matches(self, path: Path, asset: dict[str, Any]) -> bool:
+        try:
+            return (path.is_file() and path.stat().st_size == asset["size"]
+                    and sha256_file(path) == asset["sha256"])
+        except OSError:
+            return False
+
+    def import_package(self, source: Path, asset: dict[str, Any] | None = None,
+                       *, version: str | None = None) -> dict[str, Any]:
+        """Stage an explicitly selected archive. Installing and launching still require opt-in."""
+        asset = asset or self.asset()
+        target = self.paths.package(asset, version)
+        try:
+            if not source.is_file() or source.stat().st_size != asset["size"]:
+                raise BridgeError(f"selecione o AppImage com {asset['size']} bytes", "size-mismatch")
+            if source.resolve() == target.resolve() and not target.is_symlink():
+                if not self.package_matches(target, asset):
+                    raise BridgeError("SHA-256 difere do valor fixado", "hash-mismatch")
+                target.chmod(0o400)
+                return {"package": "verified", "imported": False, "sha256": asset["sha256"]}
+            blocked = set(self.preflight()["blocked"]) & {"filesystem-permissions", "disk", "platform"}
+            if blocked:
+                raise BridgeError("preflight bloqueou: " + ", ".join(sorted(blocked)), "preflight")
+            private_dir(self.paths.root)
+            private_dir(target.parent)
+            if shutil.disk_usage(target.parent).free < asset["size"] + DISK_MARGIN_BYTES:
+                raise BridgeError("espaço insuficiente para importar o pacote com margem", "preflight")
+            with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".import-", delete=False) as staged:
+                temporary = Path(staged.name)
+                try:
+                    with source.open("rb") as archive:
+                        remaining = asset["size"] + 1
+                        while remaining and (chunk := archive.read(min(1024 * 1024, remaining))):
+                            staged.write(chunk)
+                            remaining -= len(chunk)
+                    staged.flush()
+                    if staged.tell() != asset["size"]:
+                        raise BridgeError("o arquivo mudou durante a importação", "size-mismatch")
+                    if sha256_file(temporary) != asset["sha256"]:
+                        raise BridgeError("SHA-256 difere do valor fixado", "hash-mismatch")
+                    if not target.is_symlink() and self.package_matches(target, asset):
+                        return {"package": "verified", "imported": False, "sha256": asset["sha256"]}
+                    os.fchmod(staged.fileno(), 0o400)
+                    os.fsync(staged.fileno())
+                    os.replace(temporary, target)
+                finally:
+                    temporary.unlink(missing_ok=True)
+        except OSError as error:
+            raise BridgeError(f"importação falhou: {error}", "import-failed") from None
+        return {"package": "verified", "imported": True, "sha256": asset["sha256"]}
+
     def fetch(self) -> dict[str, Any]:
         state = self.load_state()
         self.require_opt_in(state)
         asset = self.asset()
+        target = self.paths.package(asset)
         if self.package_state()["state"] == "verified":
             return {"package": "verified", "downloaded": False}
-        if self.paths.instance or self.env.get("PZ_CHATGPT_WEB_NO_DOWNLOAD") == "1":
-            raise BridgeError(
-                f"Download manual necessário ({asset['size']} bytes): {self.asset_url(asset)}; "
-                f"SHA-256 {asset['sha256']}; destino {self.paths.package(asset)}", "manual-download")
+        if self.paths.instance:
+            shared = self.paths.pin_root / "packages" / PIN["version"] / asset["name"]
+            if not shared.is_symlink() and self.package_matches(shared, asset):
+                return {**self.import_package(shared, asset), "downloaded": False}
+        if self.manual_download(asset):
+            raise self.manual_download_error(asset)
         blocked = set(self.preflight()["blocked"]) & {"filesystem-permissions", "disk", "platform"}
         if blocked:
             raise BridgeError("preflight bloqueou: " + ", ".join(sorted(blocked)), "preflight")
         private_dir(self.paths.root)
-        target = self.paths.package(asset)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        partial = target.with_name(target.name + ".part")
+        private_dir(target.parent)
+        descriptor, name = tempfile.mkstemp(dir=target.parent, prefix=".fetch-")
+        os.close(descriptor)
+        partial = Path(name)
         try:
             self.runner.download(self.asset_url(asset), partial, asset["size"])
             size = partial.stat().st_size
@@ -1932,7 +2042,7 @@ class Bridge:
         self.require_opt_in(state)
         package = self.package_state()
         if package["state"] != "verified":
-            raise BridgeError("pacote ausente ou não confere com o pin; rode `fetch`",
+            raise BridgeError("pacote ausente ou inválido; confira `plan` e use `import-package`",
                               "package-unverified")
         if self.launcher_active():
             raise BridgeError("launcher ativo; rode `disable` antes de reinstalar", "launcher-active")
@@ -2001,11 +2111,17 @@ class Bridge:
                                             "sha256": sha}}}
 
     def update_check(self) -> dict[str, Any]:
-        self.require_opt_in(self.load_state())
-        latest = self.latest_release()
+        state = self.load_state()
+        self.require_opt_in(state)
         current = PIN["version"]
+        if state.get("updatePending") or self.runtime_migration_needed():
+            return {"current": current, "latest": current, "available": False, "recoveryPending": True,
+                    "package": self.package_plan(self.asset())}
+        latest = self.latest_release()
         return {"current": current, "latest": latest["version"],
-                "available": version_tuple(latest["version"]) > version_tuple(current)}
+                "available": version_tuple(latest["version"]) > version_tuple(current),
+                "package": self.package_plan(latest["assets"][self.platform_key()], latest["version"])
+                if self.platform_key() in latest["assets"] else None}
 
     def _switch_pin(self, data: bytes | None) -> None:
         if data is None:
@@ -2015,7 +2131,8 @@ class Bridge:
             atomic_write(self.paths.pin_file, data)
         self.paths = Paths(self.env)
 
-    def update(self, report: Callable[[str, str], None] = lambda *_: None) -> dict[str, Any]:
+    def update(self, report: Callable[[str, str], None] = lambda *_: None,
+               package: Path | None = None) -> dict[str, Any]:
         """Verify the new release; keep post-install configuration failures resumable."""
         if self.paths.instance:
             raise BridgeError("atualize pela conta principal; as contas dedicadas reutilizam o pacote",
@@ -2032,6 +2149,14 @@ class Bridge:
         latest = self.latest_release()
         if version_tuple(latest["version"]) <= version_tuple(previous_version):
             return {"update": "current", "version": previous_version}
+        asset = latest["assets"].get(self.platform_key())
+        if asset is None:
+            raise BridgeError("release sem pacote para este host", "unsupported-platform")
+        target = self.paths.package(asset, latest["version"])
+        if package is not None:
+            self.import_package(package, asset, version=latest["version"])
+        elif self.manual_download(asset) and (target.is_symlink() or not self.package_matches(target, asset)):
+            raise self.manual_download_error(asset, latest["version"], "update --package ARQUIVO")
         report("versão", f"{previous_version} → {latest['version']}")
         try:
             previous = self.paths.pin_file.read_bytes()
@@ -2044,7 +2169,7 @@ class Bridge:
         except BridgeError:
             self._switch_pin(previous)
             raise
-        report("pacote", "baixado e conferido (SHA-256 da release)")
+        report("pacote", "conferido com o SHA-256 da release")
         was_active = self.launcher_active()
         if was_active:
             try:
@@ -2549,9 +2674,18 @@ class Bridge:
         return {"webModel": "configured", "diff": check["diff"], "backup": str(backup)}
 
     def ensure_fresh_conversation_per_turn(self) -> bool:
-        """Upstream #956: retained chats fail model verification; force a new chat per turn."""
+        """Work around #956 only for the affected automatic runtime and an unset preference."""
         config = self.upstream_config()
-        if not config or config.get("experimentalFreshConversationPerTurn") is True:
+        if not config:
+            return False
+        if config.get("browserInteractionMode") == "manual":
+            if config.get("experimentalFreshConversationPerTurn") is True:
+                raise BridgeError("modo de navegador manual exige conversa nova por turno desligada. "
+                                  "Ajuste a preferência no launcher e retome a preparação.",
+                                  "fresh-conversation-conflict")
+            return False
+        if (str(config.get("releaseVersion") or PIN["version"]) != "6.1.17"
+                or "experimentalFreshConversationPerTurn" in config):
             return False
         path = self.paths.core_home / "config.json"
         private_dir(self.paths.journal)
@@ -2580,9 +2714,17 @@ class Bridge:
         self.launch()
 
     def setup(self, report: Callable[[str, str], None] = lambda *_: None,
-              login_wait: float = LOGIN_WAIT_SECONDS) -> dict[str, Any]:
-        """Everything from a recorded opt-in to a working Web model, idempotent."""
-        self.require_opt_in(self.load_state())
+              login_wait: float = LOGIN_WAIT_SECONDS, *,
+              mode: str | None = None, target: str = "bridge") -> dict[str, Any]:
+        """Prepare the browser transport, then finish the selected guided journey."""
+        state = self.load_state()
+        self.require_opt_in(state)
+        if target != "bridge":
+            self.require_surface(target)
+        fetched = self.fetch()
+        if mode and state.get("desiredMode") != mode:
+            state["desiredMode"] = mode
+            self.save_state(state)
         self.recover_runtime_migration()
         steps: list[dict[str, str]] = []
 
@@ -2597,7 +2739,7 @@ class Bridge:
             done("isolamento", f"{len(fixed['stoppedLaunchers'])} launcher(s) fora do isolamento "
                  "encerrado(s); autostart upstream "
                  + ("movido para quarentena" if fixed["quarantinedAutostart"] else "ausente"))
-        done("pacote", "baixado e conferido com o pin" if self.fetch()["downloaded"]
+        done("pacote", "baixado e conferido com o pin" if fetched["downloaded"]
              else "já presente e conferido com o pin")
         if self.restore_autostart():
             done("início no login", "entrada PhaseZero ausente foi recriada (opt-in já registrado)")
@@ -2661,6 +2803,8 @@ class Bridge:
         if not self.route_verify()["ok"]:
             raise BridgeError("configuração do perfil tem mudanças inesperadas; rode `route verify`",
                               "config-drift")
+        if mode == "browser-only" and (self.upstream_config() or {}).get("mode") == "full":
+            self.tools_disable()
         if self.ensure_fresh_conversation_per_turn():
             if self.runner.port_in_use(self.paths.port) and not self.runner.codex_processes(
                     self.paths.codex_home):
@@ -2679,15 +2823,29 @@ class Bridge:
         state = self.load_state()
         if state.pop("updatePending", None) is not None:
             self.save_state(state)
-        self.runner.notify(NOTIFY_TITLE + " — pronto",
-                           "Modelo Web ativo no perfil dedicado.\n"
-                           "Abra com: pz ai chatgpt-web desktop\n"
-                           "O Codex Desktop normal continua na cota nativa.")
-        return {"ready": True, "steps": steps, "stage": self.status()["stage"],
+        if mode == "full":
+            try:
+                self.tools_enable()
+                self.require_full_connection()
+            except BridgeError as error:
+                pending = self.tools_steps()["next"] or {}
+                self.runner.notify(NOTIFY_TITLE + " — Full pendente", str(error))
+                return {"ready": False, "webReady": True, "desiredMode": "full",
+                        "stage": self.status()["stage"], "steps": steps,
+                        "model": self.default_model(), "blocker": {"code": error.code,
+                        "detail": str(error), "action": pending.get("action")},
+                        "next": [pending.get("action") or "pz ai chatgpt-web tools check"]}
+            done("Full", "túnel e conector ativos; teste de ferramenta disponível")
+        active_mode = (self.upstream_config() or {}).get("mode")
+        self.runner.notify(NOTIFY_TITLE + " — preparado",
+                           "Full conectado no perfil dedicado." if mode == "full" else
+                           "Transporte Web preparado no perfil dedicado.")
+        return {"ready": True, "webReady": True, "desiredMode": mode or state.get("desiredMode", DEFAULT_WEB_MODE),
+                "steps": steps, "stage": self.status()["stage"],
                 "model": self.default_model(), "liveCodexRouteTouched": self.live_route_touched(),
-                "next": ["pz ai chatgpt-web desktop (Codex Desktop no perfil dedicado)",
+                "next": [f"pz ai chatgpt-web desktop --mode {'tools' if active_mode == 'full' else 'web'}",
                          "pz ai chatgpt-web smoke   (turno real; gasta 1 mensagem da conta)",
-                         "pz ai chatgpt-web codex   (Codex no perfil dedicado, sandbox read-only)",
+                         "pz ai chatgpt-web codex   (Codex no perfil dedicado)",
                          "pz ai chatgpt-web disable (restaura a rota e encerra o launcher)"]}
 
     def smoke(self) -> dict[str, Any]:
@@ -2719,6 +2877,65 @@ class Bridge:
         if not ok:
             result["detail"] = (err or out).strip()[-600:]
         return result
+
+    def last_tool_test(self, state: dict[str, Any]) -> dict[str, Any] | None:
+        config = self.upstream_config() or {}
+        record = state.get("lastToolTest")
+        if (isinstance(record, dict) and config.get("mode") == "full"
+                and record.get("version") == PIN["version"]
+                and record.get("tunnel") == self.tunnel_id(state)
+                and record.get("connectedAt") == (state.get("toolsEnabled") or {}).get("at")):
+            return {key: record.get(key) for key in ("at", "ok", "toolObserved", "version")}
+        return None
+
+    def tools_test(self, acknowledged: bool) -> dict[str, Any]:
+        if not acknowledged:
+            raise BridgeError("o teste usa um turno da conta; confirme com `--acknowledge-turn`",
+                              "turn-consent-required")
+        self.require_full_connection()
+        self.require_surface("cli")
+        state = self.load_state()
+        tunnel = self.tunnel_id(state)
+        nonce = secrets.token_hex(16)
+        parent = private_dir(self.paths.root / "smoke")
+        probe = "phasezero-probe.txt"
+        with tempfile.TemporaryDirectory(dir=parent, prefix="tool-test-") as folder:
+            scratch = Path(folder)
+            atomic_write(scratch / probe, (nonce + "\n").encode())
+            reply_file = scratch / "reply.txt"
+            command, env = self.codex_command(
+                ["exec", "--json", "--skip-git-repo-check", "-C", folder, "-m",
+                 self.default_model(light=True), "-o", str(reply_file),
+                 f"Use somente a ferramenta de terminal para executar cat {probe} nesta pasta. "
+                 "Responda somente com o conteúdo, sem mudar arquivos nem usar outras ferramentas."],
+                isolated=True, network=True)
+            code, out, _ = self.runner.run(command, env=env, timeout=SMOKE_TIMEOUT_SECONDS,
+                                           input_text="")
+            try:
+                reply = reply_file.read_text(encoding="utf-8").strip()
+            except OSError:
+                reply = ""
+        observed = False
+        for line in out.splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(event, dict) or event.get("type") != "item.completed":
+                continue
+            item = event.get("item")
+            if (isinstance(item, dict) and item.get("type") == "command_execution"
+                    and item.get("exit_code") == 0 and probe in str(item.get("command", ""))
+                    and str(item.get("aggregated_output", "")).strip() == nonce):
+                observed = True
+                break
+        result = {"ok": code == 0 and observed and reply == nonce, "toolObserved": observed,
+                  "at": iso(self.clock()), "version": PIN["version"]}
+        state = self.load_state()
+        state["lastToolTest"] = {**result, "tunnel": tunnel,
+                                 "connectedAt": (state.get("toolsEnabled") or {}).get("at")}
+        self.save_state(state)
+        return {**result, "exitCode": code, "sandbox": "workspace-write", "approval": APPROVAL_POLICY}
 
     # ---- opt-in start at login -------------------------------------------
 
@@ -3063,12 +3280,13 @@ class Bridge:
             if self.shortcuts_status()["state"] != "installed":
                 raise BridgeError("atalhos não estão instalados (ou foram alterados); rode "
                                   "`pz ai chatgpt-web shortcuts install`", "shortcuts-off")
+            self.require_surface("desktop")
+            if mode == "web":
+                mode = self.default_desktop_mode()
             if mode == "tools":
                 self.require_tools_ready(self.load_state())
             if not (self.launcher_active() and self.runner.port_in_use(self.paths.port)):
                 self.setup(login_wait=0)
-            if mode == "web" and (self.upstream_config() or {}).get("mode") == "full":
-                mode = "tools"  # the main shortcut follows the launcher's current mode
             return self.desktop(mode)
         except BridgeError as error:
             body = f"{error}" + {"shortcuts-off": ""}.get(error.code,
@@ -3077,9 +3295,7 @@ class Bridge:
                 pending = self.tools_steps()["next"] or {}
                 body = ("O modo com ferramentas ainda não pode abrir.\n"
                         f"Falta: {pending.get('detail', error)}.\n"
-                        f"Próximo passo: {pending.get('action', 'pz ai chatgpt-web tools status')}\n"
-                        "Enquanto isso, o atalho \"ChatGPT Web no Codex\" segue funcionando "
-                        "(sem ferramentas locais).")
+                        f"Próximo passo: {pending.get('action', 'pz ai chatgpt-web tools status')}")
             self.runner.notify(f"{NOTIFY_TITLE} — {label} não abriu", body, critical=True)
             raise
 
@@ -3481,9 +3697,11 @@ class Bridge:
             current = {}
         return {**profile, "applied": current.get("sandbox_mode") == profile["sandbox"]
                 and current.get("approval_policy") == profile["approval"],
+                "effectiveSandbox": current.get("sandbox_mode"),
+                "effectiveApproval": current.get("approval_policy"),
                 "codexHome": str(self.paths.codex_home),
-                "note": "Escrita e rede seguem este sandbox nos turnos do Codex Desktop e do "
-                        "`codex`; `smoke` e `ask` sempre rodam somente leitura."}
+                "note": "Desktop e CLI seguem este sandbox. Testes Full usam diretório próprio, "
+                        "sandbox workspace-write e aprovação on-request."}
 
     # ---- tools mode (Full) ------------------------------------------------
 
@@ -3503,8 +3721,9 @@ class Bridge:
         found = ((self.upstream_config() or {}).get("tunnel") or {}).get("tunnelId")
         return found if isinstance(found, str) and TUNNEL_ID.fullmatch(found) else None
 
-    def connector_status(self) -> dict[str, Any]:
-        tunnel = self.tunnel_id(self.load_state())
+    def connector_status(self, tunnel: str | None = None) -> dict[str, Any]:
+        tunnel = tunnel or ((self.upstream_config() or {}).get("tunnel") or {}).get("tunnelId")
+        tunnel = tunnel or self.tunnel_id(self.load_state())
         if not tunnel:
             return {"ok": False, "detail": "túnel não registrado"}
         return self.runner.connector_status(self.paths.launcher_data / "DevToolsActivePort",
@@ -3558,9 +3777,8 @@ class Bridge:
     def tools_enable(self, tunnel_id: str | None = None) -> dict[str, Any]:
         """Switch the isolated launcher to Full, verify tunnel and connector, or roll back.
 
-        Codex keeps the dedicated read-only sandbox: tools can read the task's
-        workspace, local writes stay refused. The runtime key only exists on
-        tmpfs for the duration of upstream's setup.
+        Preserve the profile's sandbox. The runtime key is staged on tmpfs
+        only for the duration of upstream's setup.
         """
         state = self.load_state()
         self.require_tools_ready(state, need_broker=False)
@@ -3576,10 +3794,14 @@ class Bridge:
             raise BridgeError("rode `setup` antes: launcher ativo e logado são necessários",
                               "launcher-inactive")
         config = self.upstream_config() or {}
+        self.ensure_approval_safety(config)
         if (config.get("mode") == "full" and config.get("tunnel", {}).get("tunnelId") == tunnel
                 and self.tunnel_ready() is True and self.connector_status().get("ok") is True):
+            if state.get("desiredMode") != "full":
+                state["desiredMode"] = "full"
+                self.save_state(state)
             return {"enabled": True, "changed": False, "tunnelId": tunnel,
-                    "connector": self.connector_status(), "sandbox": "read-only"}
+                    "connector": self.connector_status(), "sandbox": self.sandbox_status()}
         backup = self._snapshot_configs("tools-enable")
         staged = self.key_stage_unchecked(state)
         try:
@@ -3602,7 +3824,7 @@ class Bridge:
                            "túnel não ficou pronto", "tunnel-timeout")
             except BridgeError as error:
                 problem = str(error)
-        connector = self.connector_status() if not problem else {}
+        connector = self.connector_status(tunnel) if not problem else {}
         if not problem and connector.get("ok") is not True:
             problem = f"conector: {connector.get('detail')}"
         if not problem and not self.route_verify()["ok"]:
@@ -3613,11 +3835,12 @@ class Bridge:
                               f"backup em {backup}", "tools-enable-failed")
         state = self.load_state()
         state["tunnelId"] = tunnel
+        state["desiredMode"] = "full"
         state["toolsEnabled"] = {"at": iso(self.clock()), "backup": str(backup),
                                  "runtime": PIN["version"]}
         self.save_state(state)
         return {"enabled": True, "changed": True, "tunnelId": tunnel, "connector": connector,
-                "sandbox": "read-only", "backup": str(backup),
+                "sandbox": self.sandbox_status(), "backup": str(backup),
                 "liveCodexRouteTouched": self.live_route_touched()}
 
     def tools_disable(self) -> dict[str, Any]:
@@ -3625,6 +3848,9 @@ class Bridge:
         state = self.load_state()
         self.require_opt_in(state)
         if (self.upstream_config() or {}).get("mode") != "full":
+            if state.get("desiredMode") != "browser-only":
+                state["desiredMode"] = "browser-only"
+                self.save_state(state)
             return {"enabled": False, "changed": False}
         backup = self._snapshot_configs("tools-disable")
         code, out, err = self._reconfigure_upstream(["--browser-only"])
@@ -3635,6 +3861,8 @@ class Bridge:
         stopped = self.stop_orphan_tunnels()
         state = self.load_state()
         state.pop("toolsEnabled", None)
+        state.pop("lastToolTest", None)
+        state["desiredMode"] = "browser-only"
         self.save_state(state)
         return {"enabled": False, "changed": True, "backup": str(backup),
                 "stoppedTunnels": stopped, "tunnelReady": self.tunnel_ready(),
@@ -3650,10 +3878,10 @@ class Bridge:
             blockers.append("chave de runtime passou do prazo de rotação")
         if self.runner.other_users():
             blockers.append("há outros usuários com sessão neste host")
+        capability = self.eligibility(state).get("planMcpCapability")
+        if capability not in {"write-unverified", "write-beta"}:
+            blockers.append("acesso completo pelo conector MCP não comprovado no plano informado")
         if need_broker:
-            capability = self.eligibility(state).get("planMcpCapability")
-            if capability not in {"write-unverified", "write-beta"}:
-                blockers.append("acesso completo pelo conector MCP não comprovado no plano informado")
             config = self.upstream_config() or {}
             if config.get("mode") != "full":
                 blockers.append("launcher não está no modo com ferramentas")
@@ -3712,8 +3940,8 @@ class Bridge:
              "plano informado admite MCP completo; chamada real ainda necessária"
              if eligibility.get("planMcpCapability") == "write-beta" else
              "acesso completo não disponível ou não comprovado no plano informado",
-             "Confira permissões do plugin MCP nesta conta. Mantenha o modo Web até "
-             "uma chamada real de escrita reversível ser aprovada e concluída."),
+             "Confira permissões do plugin MCP nesta conta. A escrita segue o sandbox "
+             "e requer validação própria."),
             ("developer-mode", (record or {}).get("developerMode") == "yes",
              "modo desenvolvedor do ChatGPT " + ("confirmado" if (record or {}).get("developerMode")
                                                  == "yes" else "não confirmado"),
@@ -3760,14 +3988,15 @@ class Bridge:
         return {"ready": pending is None, "steps": listed, "next": pending,
                 "webModelStillWorks": config.get("mode") == "browser-only",
                 "planSource": PLAN_SOURCE, "lockedCapabilities": LOCKED_CAPABILITIES,
-                "note": "Ferramentas rodam no sandbox somente leitura do perfil dedicado; "
-                        "escrita local segue bloqueada. `tools disable` volta ao modo Web."}
+                "sandbox": self.sandbox_status(), "lastToolTest": self.last_tool_test(state),
+                "note": "Ferramentas seguem o sandbox e a aprovação do perfil. "
+                        "`tools disable` seleciona o modo somente Web."}
 
     def tools_check(self) -> dict[str, Any]:
         state = self.load_state()
         blockers: list[str] = []
         try:
-            self.require_tools_ready(state)
+            self.require_full_connection()
         except BridgeError as error:
             blockers.append(str(error))
         doctor: Any = None
@@ -3776,7 +4005,10 @@ class Bridge:
             try:
                 doctor = json.loads(out)
             except ValueError:
+                doctor = None
+            if not isinstance(doctor, dict):
                 doctor = {"ok": False, "detail": (err or out).strip()[:300]}
+                blockers.append("doctor upstream não produziu diagnóstico válido")
             failing = [check for check in doctor.get("checks", [])
                        if isinstance(check, dict) and check.get("status") == "error"
                        and check.get("id") != "tunnel-runtime"]
@@ -3784,16 +4016,11 @@ class Bridge:
                 blockers.append("doctor upstream reportou falha"
                                 + (": " + self.route_status()["hint"]
                                    if self.route_status().get("desktopRewroteConfig") else ""))
-            if self.upstream_config().get("mode") == "full":
-                if self.tunnel_ready() is not True:
-                    blockers.append("túnel não respondeu pronto")
-                connector = self.connector_status()
-                if connector.get("ok") is not True:
-                    blockers.append(f"conector: {connector.get('detail')}")
         else:
             blockers.append("runtime upstream não configurado")
         return {"ready": not blockers, "blockers": blockers, "doctor": doctor,
                 "capability": self.eligibility(state)["tools"],
+                "sandbox": self.sandbox_status(), "lastToolTest": self.last_tool_test(state),
                 "lockedCapabilities": LOCKED_CAPABILITIES,
                 "note": "O health do túnel e o conector na conta são conferidos aqui; o "
                         "doctor upstream marca como parado um túnel do launcher."}
@@ -3814,6 +4041,37 @@ class Bridge:
         if config.get("mode") == "full":
             self.require_tools_ready(state)
 
+    def require_full_connection(self) -> None:
+        state = self.load_state()
+        if (self.upstream_config() or {}).get("mode") != "full":
+            self.require_tools_ready(state)
+        self.require_ready(state)
+        if self.session_present(self.paths.launcher_data) is not True:
+            raise BridgeError("login ChatGPT pendente na janela do launcher", "login-required")
+        if not self.runner.port_in_use(self.paths.port):
+            raise BridgeError("bridge local indisponível; retome a preparação", "daemon-unavailable")
+        if self.tunnel_ready() is not True:
+            raise BridgeError("túnel indisponível; confira `tools check`", "tunnel-unavailable")
+        connector = self.connector_status()
+        if connector.get("ok") is not True:
+            raise BridgeError(f"conector: {connector.get('detail')}", "connector-unavailable")
+
+    def require_surface(self, target: str) -> str:
+        desktop = target == "desktop"
+        launcher = self.executable(DESKTOP_COMMAND if desktop else "codex")
+        if not launcher:
+            raise BridgeError("Launcher Desktop compatível ausente. Abra Instalar Codex Desktop "
+                              "em Contas Codex ou consulte `pz ai desktop status`." if desktop else
+                              "Codex CLI ausente. Use `pz ai setup codex`.",
+                              "desktop-missing" if desktop else "codex-missing")
+        if desktop and self.paths.instance and not desktop_profiles_supported():
+            raise BridgeError("Launcher Desktop sem isolamento de múltiplas contas comprovado.",
+                              "desktop-isolation")
+        return launcher
+
+    def default_desktop_mode(self) -> str:
+        return "web" if self.load_state().get("desiredMode") == "browser-only" else "tools"
+
     def codex_signed_in(self) -> bool:
         """Codex's own login in the dedicated profile (needed for the model list)."""
         return (self.paths.codex_home / "auth.json").is_file()
@@ -3831,16 +4089,15 @@ class Bridge:
         """Open Codex Desktop as a separate instance bound to the dedicated profile."""
         state = self.load_state()
         self.require_opt_in(state)
+        launcher = self.require_surface("desktop")
         tools = mode == "tools"
         if not tools and (self.upstream_config() or {}).get("mode") == "full":
             raise BridgeError("o launcher está no modo com ferramentas; use o atalho "
                               "\"com ferramentas\" (`desktop --mode tools`)", "full-mode")
-        self.require_ready(state)
         if tools:
-            self.require_tools_ready(state)
-        launcher = shutil.which(DESKTOP_COMMAND, path=self.env.get("PATH"))
-        if not launcher:
-            raise BridgeError("Codex Desktop não encontrado no PATH", "desktop-missing")
+            self.require_full_connection()
+        else:
+            self.require_ready(state)
         self.sync_account_theme()
         env = dict(self.env)
         env["CODEX_HOME"] = str(self.paths.codex_home)
@@ -3848,8 +4105,6 @@ class Bridge:
         if self.paths.instance:
             if len(os.fsencode(self.paths.codex_home / "ipc/ipc.sock")) > 107:
                 raise BridgeError("Caminho do perfil excede limite de socket Linux; use raiz de dados mais curta.", "desktop-path")
-            if not desktop_profiles_supported():
-                raise BridgeError("Launcher Desktop sem isolamento de múltiplas contas comprovado.", "desktop-isolation")
             slot = int(self.env["PZ_CHATGPT_WEB_SLOT"])
             base = self.paths.root.parent / "desktop" / "web"
             source_config = Path(self.env.get("PZ_CODEX_ACCOUNTS_XDG_CONFIG_HOME")
@@ -3930,7 +4185,10 @@ class Bridge:
         sandbox = self.sandbox_profile() if not isolated else {
             "sandbox": "workspace-write" if network else "read-only", "approval": APPROVAL_POLICY}
         # Full mode refuses turns whose trusted context does not state network access.
-        extra = ["-c", "sandbox_workspace_write.network_access=true"] if isolated and network else []
+        extra = ["-c", "sandbox_workspace_write.network_access=true",
+                 "-c", "sandbox_workspace_write.writable_roots=[]",
+                 "-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true",
+                 "-c", "sandbox_workspace_write.exclude_slash_tmp=true"] if isolated and network else []
         return [codex, "--sandbox", sandbox["sandbox"], "--ask-for-approval", sandbox["approval"],
                 *extra, *model, *args], env
 
@@ -3948,16 +4206,23 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--json", action="store_true",
                         help="saída JSON em setup, status, smoke e repair")
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("plan", "status", "fetch", "install", "launch", "stop", "disable", "opt-out",
+    for name in ("fetch", "install", "launch", "stop", "disable", "opt-out",
                  "repair", "adopt-session", "smoke"):
         sub.add_parser(name)
+    plan = sub.add_parser("plan")
+    plan.add_argument("--target", choices=("bridge", "cli", "desktop"), default="bridge")
+    status = sub.add_parser("status")
+    status.add_argument("--summary", action="store_true", help="estado local sem revalidar hashes")
+    importer = sub.add_parser("import-package", help="confere e importa AppImage baixado")
+    importer.add_argument("package", type=Path)
     compat = sub.add_parser("dom-compat")  # internal: run by the compat unit
     compat.add_argument("--devtools-file", required=True)
     update = sub.add_parser("update", help="atualiza o app para a release mais nova (hash conferido)")
     update.add_argument("--check", action="store_true", help="só consulta, não altera nada")
+    update.add_argument("--package", help="AppImage da release exibida em update --check")
     desktop = sub.add_parser("desktop", help="Codex Desktop no perfil dedicado")
     desktop.add_argument("--mode", choices=("auto", "web", "tools"), default="auto",
-                         help="auto segue o modo do launcher (Web ou com ferramentas)")
+                         help="auto abre Full por padrão ou segue a escolha explícita somente Web")
     shortcuts = sub.add_parser("shortcuts", help="atalhos locais de menu e área de trabalho")
     shortcuts.add_argument("action", choices=("status", "install", "remove", "run"))
     shortcuts.add_argument("--mode", choices=("web", "tools"), default="web")
@@ -3972,6 +4237,9 @@ def build_parser() -> argparse.ArgumentParser:
     ask.add_argument("--commits", type=int, default=HISTORY_DEFAULT_COMMITS)
     ask.add_argument("question", nargs="+")
     setup = sub.add_parser("setup", help="faz tudo: pacote, launcher isolado, login, modelo Web")
+    setup.add_argument("--mode", choices=("full", "browser-only"),
+                       help="Full por padrão; preparação seguinte preserva a escolha registrada")
+    setup.add_argument("--target", choices=("bridge", "cli", "desktop"), default="bridge")
     setup.add_argument("--login-wait", type=int, default=LOGIN_WAIT_SECONDS,
                        help="segundos aguardando o login na janela do launcher")
     opt_in = sub.add_parser("opt-in")
@@ -3997,9 +4265,10 @@ def build_parser() -> argparse.ArgumentParser:
     autostart.add_argument("--acknowledge-autostart", action="store_true")
     sandbox = sub.add_parser("sandbox", help="sandbox do perfil: herdado (padrão) ou isolado")
     sandbox.add_argument("action", choices=("status", "inherit", "isolated"))
-    tools = sub.add_parser("tools", help="ferramentas pelo conector (sandbox somente leitura)")
-    tools.add_argument("action", choices=("status", "check", "enable", "disable"))
+    tools = sub.add_parser("tools", help="ferramentas pelo conector e sandbox do perfil")
+    tools.add_argument("action", choices=("status", "check", "enable", "disable", "test"))
     tools.add_argument("--tunnel-id", help="túnel OpenAI (só na primeira ativação)")
+    tools.add_argument("--acknowledge-turn", action="store_true", help="autoriza 1 turno para o teste")
     codex = sub.add_parser("codex")
     codex.add_argument("args", nargs=argparse.REMAINDER)
     return parser
@@ -4008,9 +4277,9 @@ def build_parser() -> argparse.ArgumentParser:
 def dispatch(bridge: Bridge, args: argparse.Namespace) -> Any:
     command = args.command
     if command == "plan":
-        return bridge.plan()
+        return bridge.plan(args.target)
     if command == "status":
-        return bridge.status()
+        return bridge.status(summary=args.summary)
     if command == "opt-in":
         return bridge.opt_in({name[len("acknowledge_"):].replace("_", "-")
                               for name, value in vars(args).items()
@@ -4022,22 +4291,22 @@ def dispatch(bridge: Bridge, args: argparse.Namespace) -> Any:
                                          args.single_user_trusted)
     if command == "fetch":
         return bridge.fetch()
+    if command == "import-package":
+        return bridge.import_package(args.package.expanduser())
     if command == "install":
         return bridge.install()
     if command == "update":
         if args.check:
             return bridge.update_check()
-        if args.json:
-            return bridge.update()
-        return bridge.update(lambda step, detail: print(f"• {step}: {detail}", flush=True))
+        report = (lambda *_: None) if args.json else (
+            lambda step, detail: print(f"• {step}: {detail}", flush=True))
+        return bridge.update(report, package=Path(args.package).expanduser() if args.package else None)
     if command == "launch":
         return bridge.launch()
     if command == "smoke":
         return bridge.smoke()
     if command == "desktop":
-        mode = args.mode
-        if mode == "auto":
-            mode = "tools" if (bridge.upstream_config() or {}).get("mode") == "full" else "web"
+        mode = bridge.default_desktop_mode() if args.mode == "auto" else args.mode
         return bridge.desktop(mode)
     if command == "shortcuts":
         if args.action == "install":
@@ -4094,6 +4363,8 @@ def dispatch(bridge: Bridge, args: argparse.Namespace) -> Any:
             return bridge.tools_enable(args.tunnel_id)
         if args.action == "disable":
             return bridge.tools_disable()
+        if args.action == "test":
+            return bridge.tools_test(args.acknowledge_turn)
         return bridge.tools_steps() if args.action == "status" else bridge.tools_check()
     raise BridgeError(f"comando desconhecido: {command}", "usage")
 
@@ -4104,6 +4375,7 @@ STAGE_LABELS = {
     "off": "desligado (rode `setup`)",
     "opted-in": "aceito, pacote ainda não instalado",
     "package-verified": "launcher instalado, modelo Web ainda não configurado",
+    "package-present": "pacote presente, integridade a conferir",
     "launcher-configured": "configurado, rota inativa",
     "web-model": "modelo Web ativo (sem ferramentas locais)",
     "tools-experimental": "modelo Web com ferramentas (experimental)",
@@ -4118,15 +4390,20 @@ def render(command: str, result: dict[str, Any]) -> str:
     """Short pt-BR summary for people; `--json` keeps the full payload."""
     lines: list[str] = []
     if command == "setup":
-        lines += ["", f"Pronto: {STAGE_LABELS.get(result['stage'], result['stage'])}.",
+        header = (f"Preparado: {STAGE_LABELS.get(result['stage'], result['stage'])}."
+                  if result["ready"] else f"Full pendente — {result['blocker']['detail']}")
+        lines += ["", header,
                   f"Modelo padrão: {result['model']}", "Próximos passos:"]
         lines += [f"  {item}" for item in result["next"]]
     elif command == "status":
         isolation = result["isolation"]
+        package = result["package"]
+        package_label = {"verified": "conferido com o pin", "present-unchecked": "presente · hash a conferir",
+                         "mismatch": "divergente", "absent": "ausente"}.get(package["state"], package["state"])
         lines += [
             f"ChatGPT Web no Codex (experimental) — {STAGE_LABELS.get(result['stage'], result['stage'])}",
-            f"  {mark(result['package']['state'] == 'verified')} pacote {result['pin']['version']} "
-            "conferido com o pin",
+            f"  modo escolhido {'Full' if result['desiredMode'] == 'full' else 'somente Web'}",
+            f"  pacote {result['pin']['version']} · {package_label}",
             f"  {mark(result['launcher']['active'])} launcher no unit isolado",
             f"  {mark(isolation['ok'])} isolamento (sem launcher solto, sem autostart upstream)",
             f"  {mark(result['signedIn'])} sessão ChatGPT no perfil do launcher",
@@ -4137,6 +4414,9 @@ def render(command: str, result: dict[str, Any]) -> str:
         smoke = result.get("lastSmoke")
         if smoke:
             lines.append(f"  {mark(smoke['ok'])} último turno real: {smoke['at']} ({smoke['model']})")
+        proof = result.get("lastToolTest")
+        if proof:
+            lines.append(f"  {mark(proof['ok'])} último teste de leitura por ferramenta: {proof['at']}")
         if not isolation["ok"]:
             lines.append("  → rode `pz ai chatgpt-web repair`")
         autostart = result["autostart"]["state"]
@@ -4144,7 +4424,7 @@ def render(command: str, result: dict[str, Any]) -> str:
                      + {"off": "desligado (ligue com `autostart enable --acknowledge-autostart`)",
                         "enabled": "ligado, pelo unit isolado",
                         "inconsistent": "INCONSISTENTE; rode `repair` (ou `autostart disable`)"}[autostart])
-        lines.append("Bloqueado por desenho: escrita local, autostart do launcher upstream, "
+        lines.append("Bloqueado por desenho: autostart do launcher upstream, "
                      "rota do ~/.codex, catálogo.")
     elif command == "smoke":
         lines.append(f"{mark(result['ok'])} turno real via {result['model']} "
@@ -4170,18 +4450,23 @@ def render(command: str, result: dict[str, Any]) -> str:
                 return ("✓ modo Web (sem ferramentas); túnel desligado com o daemon Full"
                         if result["changed"] else "✓ ferramentas já estavam desligadas")
             connector = result.get("connector") or {}
+            sandbox = result["sandbox"]
             return "\n".join([
                 "✓ ferramentas ativas" + ("" if result["changed"] else " (já estavam)"),
                 f"  ✓ túnel {result['tunnelId']} pronto",
                 f"  ✓ conector {connector.get('connector', '?')} ligado ao túnel "
                 f"(permissão na conta: {connector.get('permission', '?')})",
-                "  ✓ Codex no sandbox somente leitura: ferramentas leem, escrita local recusada",
+                f"  Codex no sandbox {sandbox['sandbox']} · aprovação {sandbox['approval']}",
                 "Use: pz ai chatgpt-web desktop --mode tools   |   desligar: tools disable"])
         if "steps" not in result:
             return json.dumps(result, ensure_ascii=False, indent=2)
         lines.append("ChatGPT Web com ferramentas (experimental) — "
                      + ("pronto para abrir" if result["ready"] else "ainda bloqueado"))
         lines += [f"  {mark(item['ok'])} {item['detail']}" for item in result["steps"]]
+        sandbox = result["sandbox"]
+        effective = sandbox["effectiveSandbox"] or "pendente"
+        approval = sandbox["effectiveApproval"] or "pendente"
+        lines.append(f"  sandbox aplicado {effective} · aprovação {approval}")
         if result["next"]:
             lines += ["Próximo passo:", f"  {result['next']['action']}"]
         if result["webModelStillWorks"]:
@@ -4246,13 +4531,16 @@ def main(argv: list[str] | None = None, *, env: dict[str, str] | None = None) ->
         if args.command == "codex":
             extra = args.args[1:] if args.args[:1] == ["--"] else args.args
             command, env = bridge.codex_command(extra)
+            if bridge.default_desktop_mode() == "tools":
+                bridge.require_full_connection()
             return bridge.runner.exec(command, env)
         if args.command == "setup":
             interactive_opt_in(bridge)
+            mode = args.mode or bridge.load_state().get("desiredMode", DEFAULT_WEB_MODE)
             result = bridge.setup(
                 (lambda step, detail: print(f"✓ {step}: {detail}", flush=True))
-                if friendly else (lambda *_: None), args.login_wait)
-            if friendly:
+                if friendly else (lambda *_: None), args.login_wait, mode=mode, target=args.target)
+            if friendly and result["ready"]:
                 offer_autostart(bridge)
         else:
             result = dispatch(bridge, args)
@@ -4265,8 +4553,12 @@ def main(argv: list[str] | None = None, *, env: dict[str, str] | None = None) ->
         return 2 if error.code == "usage" else 1
     if friendly:
         print(render(args.command, result))
+    else:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    if args.command == "setup":
+        return 0 if result["ready"] else 1
+    if friendly or (args.command == "tools" and args.action == "test"):
         return 0 if result.get("ok", True) else 1
-    print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0
 
 

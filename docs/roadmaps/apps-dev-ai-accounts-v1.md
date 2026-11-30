@@ -3566,3 +3566,31 @@ no endpoint oficial e na UI; desconectar/expirar e desligar rede; verificar que 
 ficam desconhecidos. Na bandeja real, manter coleta lenta simulada, interagir com menu e
 fechar; confirmar processo coletor encerrado. Não usar conta privada como fixture automática.
 Evidência e resultados do lote: handoff `clean-host-development-20261024.md`.
+
+### PXA-010 · Jornada privada Codex Web com Full por padrão — 2026-11-29
+
+Estado `in_progress`. Rota em **Contas e conexões → Contas Codex**, por
+perfil habilitado. **Full** é a escolha inicial para preparar e abrir.
+**Somente Web** exige escolha explícita. A preparação pode chegar ao transporte
+Web enquanto Full aguarda um requisito. Nesse estado a abertura padrão fica
+bloqueada e o diagnóstico mostra o próximo passo.
+
+| Achado da auditoria | Mudança e aceite |
+|---|---|
+| O preflight básico passava mesmo sem `codex-desktop`. BigLinux tinha `chatgpt-bin`, sem launcher compatível comprovado. | `plan --target cli\|desktop` verifica o executável da superfície. Desktop dedicado também verifica isolamento do launcher e Electron. Ausência sinalizada antes de abrir ou preparar para Desktop. |
+| O `fetch` principal tentava baixar 191.617.657 bytes apesar do limite de 70 MB. Conta dedicada usava outro caminho e falhava no terminal. | Plano único exibe versão, origem, tamanho, SHA-256 e destino. Importação seleciona arquivo local, valida e publica por rename com modo 0400. Contas dedicadas reaproveitam somente o arquivo verificado. Atualização confere o candidato antes de mudar o pin e conserva retomada local e backups. |
+| Preparação forçava conversa nova por turno, inclusive com preferência explícita e navegador manual. | Workaround #956 restrito a 6.1.17 em automático e preferência ausente. Preservar preferências explícitas. Mostrar conflito manual + conversa nova quando já existir e orientar recuperação. |
+| Abertura tentava conectar ferramentas implicitamente. Verificação de transporte e turno de texto eram confundidos com execução de ferramenta; checklist dizia somente leitura mesmo com política herdada. | Preparar/login, abrir, conectar, verificar e testar têm ações próprias. Gate observa sessão, rota, elegibilidade, chave no cofre, túnel e conector. Exibir sandbox e aprovação do perfil. O teste consentido comprova uma leitura por evento e retorno do valor aleatório do arquivo descartável. Escrita continua com aceite próprio. |
+| Atualizar a tela relia o SHA-256 do AppImage e de toda a extração. | UI usa resumo sem revalidar a árvore. Opções de verificação e operações de instalação conferem integridade. Para aceitar uma extração instalada, o registro deve pertencer ao SHA-256 do AppImage selecionado. |
+
+**Aceite real pendente.** Versão auditada permanece 6.1.14. Candidato 6.2.0
+publicado em 23/11/2026, Linux x64, 191.645.802 bytes, SHA-256
+`b6d563a03e4d9df800f9280ed530e1d4ef053e5f5f473ae22d61563d81544d03`.
+`update --check` apresenta metadados publicados e `update --package ARQUIVO`
+usa o AppImage escolhido. Antes de promover o pin padrão, executar em conta de
+teste autorizada com launcher Desktop compatível e CLI, validar login, reabertura,
+conector, leitura real de ferramenta, fluxo de aprovação e escrita reversível,
+e restaurar a rota na falha. Confirmar atualização e retomada após interrupção.
+G2/Windows e publicação no catálogo continuam condicionados aos gates PXA-010.
+[Release 6.2.0](https://github.com/miuuyy/codex-chatgpt-web/releases/tag/v6.2.0)
+[Validação upstream do modo manual](https://github.com/miuuyy/codex-chatgpt-web/blob/v6.1.14/src/adapters/chatgpt-web/index.ts#L377-L384).

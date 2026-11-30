@@ -9,12 +9,13 @@ from xml.etree import ElementTree
 from PySide6.QtCore import Signal, Qt, QTimer, QSignalBlocker
 from PySide6.QtGui import QPixmap, QPainter, QColor, QIcon, QPainterPath, QLinearGradient, QPalette
 from PySide6.QtWidgets import (
-    QComboBox, QDialog, QDialogButtonBox, QFormLayout, QFrame, QHBoxLayout,
+    QComboBox, QDialog, QDialogButtonBox, QFormLayout, QFrame, QGridLayout, QHBoxLayout,
     QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget, QScrollArea,
 )
 
 from linux.ai.codex_profiles import COLORS, WEB_COLORS, CodexProfiles, ProfileError
-from .models import ActionSpec
+from linux.ai.chatgpt_web_bridge import PLAN_MCP_CAPABILITY, PLAN_SOURCE
+from .models import ActionParameter, ActionSpec
 
 
 def _icon_pixmap(svg: str, size: int = 44) -> QPixmap:
@@ -142,7 +143,8 @@ class CodexProfilesPanel(QWidget):
         self.hidden = hidden
         self.refresh()
 
-    def _request(self, title: str, args: tuple[str, ...], *, mutable=False, metadata=None, impact=None):
+    def _request(self, title: str, args: tuple[str, ...], *, mutable=False, metadata=None,
+                 impact=None, parameters=(), preview=None, guide="", links=(), timeout=0):
         if metadata is not None:
             self._pending_metadata = {"codex_metadata": json.dumps(metadata)}
         action = ActionSpec(
@@ -151,13 +153,114 @@ class CodexProfilesPanel(QWidget):
                          if args[0] == "remove" else
                          "Opera somente no ID de perfil selecionado; credenciais permanecem no Codex."),
             args=("ai", "codex-profiles", "--redacted", *args), icon="system-users", mutable=mutable,
-            preview_args=(("ai", "codex-profiles", "--redacted", *args, "--dry-run")
+            preview_args=(("ai", "codex-profiles", "--redacted", *preview) if preview else
+                          ("ai", "codex-profiles", "--redacted", *args, "--dry-run")
                           if args[0] in {"remove", "organize"} else
                           ("ai", "codex-profiles", "--redacted", "list")) if mutable else None,
             stdin_parameter="codex_metadata" if metadata is not None else "",
             impact=impact or "Cria ou atualiza perfil local. Não copia sessões nem autentica outra conta.",
+            parameters=parameters, guide=guide, links=links, timeout_s=timeout,
         )
         self.action_requested.emit(action)
+
+    def _web_actions(self, layout, row, desktop_installed):
+        web = row["web"]
+        if web.get("stateUnreadable"):
+            label = QLabel("Estado Web ilegível. Restaure o backup desta conta para continuar.")
+            label.setWordWrap(True)
+            layout.addWidget(label)
+            return
+        if not web["supported"] or not row["webAccess"]["enabled"]:
+            return
+        profile = row["id"]
+        plan = web["package"]
+        archive = ("web-archive", profile)
+        tools = ("web-tools", profile)
+        connection = (*tools, "--action", "status")
+        checked = web["lastToolTest"] or {}
+        mode = "Full" if web["desiredMode"] == "full" else "Somente Web"
+        detail = (f"Modo escolhido: {mode} · AppImage {plan['version']}."
+                  + (" Pacote local disponível para conferência." if web["packageAvailable"] else
+                     " Baixe o AppImage e selecione o arquivo para importar.")
+                  + (" Transporte Web preparado. Conecte Full para abrir."
+                     if web["mode"] == "browser-only" and mode == "Full" else "")
+                  + (" Ferramenta de leitura confirmada no último teste." if checked.get("ok") else
+                     " Último teste de ferramenta falhou." if checked else ""))
+        label = QLabel(detail)
+        label.setWordWrap(True)
+        layout.addWidget(label)
+        grid = QGridLayout()
+        position = 0
+
+        def action(label, name, args, *, enabled=True, primary=False, **options):
+            nonlocal position
+            button = QPushButton(label)
+            button.setObjectName("primaryButton" if primary else name)
+            button.setProperty("webRole", name)
+            button.setProperty("profileId", profile)
+            button.setEnabled(enabled)
+            button.clicked.connect(lambda: self._request(label, args, **options))
+            grid.addWidget(button, position // 2, position % 2)
+            position += 1
+
+        action("Baixar / importar AppImage", "codexProfileWebImport", (*archive, "import", "--file", "{input}"),
+               primary=not web["packageAvailable"], mutable=True,
+               preview=(*archive, "plan", "--file", "{input}"),
+               parameters=(ActionParameter("input", "AppImage baixado", "file"),),
+               guide=f"Baixe a versão {plan['version']} pelo navegador. "
+                     f"O PhaseZero confere os {plan['size']:,} bytes e o SHA-256 na importação.",
+               links=(("Baixar AppImage", plan["url"]),),
+               impact="Copia somente o AppImage validado para a área privada do PhaseZero.", timeout=600)
+        task = "web-setup-browser" if web["desiredMode"] == "browser-only" else "web-setup"
+        action("Preparar / login Web", "codexProfileWebSetup", ("terminal", profile, "--task", task),
+               enabled=web["packageAvailable"], primary=web["packageAvailable"] and not web["configured"])
+        action("Verificar conexão", "codexProfileWebToolsStatus", connection)
+        if web["configured"]:
+            action("Abrir " + mode, "codexProfileWeb", ("open", profile, "--surface", "web"),
+                   enabled=desktop_installed and web["mode"] == web["desiredMode"],
+                   primary=desktop_installed and web["mode"] == web["desiredMode"])
+            action("Registrar permissões", "codexProfileWebEligibility",
+                   ("web-eligibility", profile, "--plan", "{plan}", "--developer-mode", "{developer}",
+                    "--tunnel-permission", "{permission}", "--single-user-trusted", "{user}"),
+                   mutable=True, preview=connection,
+                   parameters=(
+                       ActionParameter("plan", "Plano ChatGPT", "choice", choices=tuple(PLAN_MCP_CAPABILITY),
+                                       default=row["webAccess"]["plan"]),
+                       ActionParameter("developer", "Modo desenvolvedor ativo?", "choice",
+                                       choices=("unknown", "yes", "no")),
+                       ActionParameter("permission", "Permissão de túnel", "choice",
+                                       choices=("none", "use", "manage")),
+                       ActionParameter("user", "Só esta conta local usa o host?", "choice", choices=("no", "yes")),
+                   ), guide="Confirme as permissões vistas na conta e no workspace do ChatGPT.",
+                   links=(("Permissões MCP", PLAN_SOURCE),), impact="Registra as permissões informadas nesta conta.")
+            action("Guardar chave do túnel", "codexProfileWebKey", ("terminal", profile, "--task", "web-key"))
+            action("Conectar Full", "codexProfileWebToolsEnable", (*tools, "--action", "enable", "--tunnel-id", "{input}"),
+                   mutable=True, preview=connection,
+                   parameters=(ActionParameter("input", "ID do túnel OpenAI", required=False, placeholder="tunnel_…"),),
+                   guide="Crie o túnel e o conector na conta ChatGPT. Informe o ID na primeira conexão. "
+                         "Guarde a chave Read + Use no cofre pelo passo anterior.",
+                   links=(("Criar túnel na OpenAI", "https://platform.openai.com/settings/organization/tunnels"),
+                          ("Configurar conector no ChatGPT", "https://chatgpt.com/#settings/Plugins")),
+                   impact="Conecta ferramentas desta conta com o sandbox e as aprovações do perfil.", timeout=600)
+            action("Testar ferramenta", "codexProfileWebToolsTest", (*tools, "--action", "test", "--acknowledge-turn"),
+                   mutable=True, enabled=web["mode"] == "full", preview=connection,
+                   impact="Usa um turno da conta para ler um arquivo descartável e comprovar a chamada de ferramenta.",
+                   timeout=600)
+            action("Usar somente Web", "codexProfileWebToolsDisable", (*tools, "--action", "disable"),
+                   mutable=True, preview=connection, enabled=web["desiredMode"] == "full",
+                   impact="Seleciona somente Web nesta conta e encerra o túnel ativo.")
+            if profile == "current":
+                action("Ver atualização", "codexProfileWebUpdateCheck", (*archive, "check-update"))
+                action("Aplicar / retomar atualização", "codexProfileWebUpdate", (*archive, "update", "--file", "{input}"),
+                       mutable=True, preview=(*archive, "check-update"),
+                       parameters=(ActionParameter("input", "AppImage da atualização", "file", required=False,
+                                                   help="Deixe vazio para retomar com o AppImage já conferido."),),
+                       guide="Conferir a atualização mostra a versão e o SHA-256 da release. "
+                             "Baixe o AppImage pelo navegador antes de selecionar o arquivo.",
+                       links=(("Releases do Codex Web GPT", "https://github.com/miuuyy/codex-chatgpt-web/releases/latest"),),
+                       impact="Atualiza o runtime compartilhado. Feche o Codex do perfil Web antes de continuar.",
+                       timeout=600)
+        layout.addLayout(grid)
 
     def remove_profiles(self, row=None):
         args = ("remove", "--id", row["id"]) if row else ("remove", "--all-custom")
@@ -319,7 +422,6 @@ class CodexProfilesPanel(QWidget):
                 line.addWidget(button)
             line.addStretch()
             layout.addLayout(line)
-            web_line = QHBoxLayout()
             access = row["webAccess"]
             preference_line = QHBoxLayout()
             web_swatch = QLabel()
@@ -349,39 +451,7 @@ class CodexProfilesPanel(QWidget):
             web_state.setObjectName("codexProfileWebState")
             web_state.setWordWrap(True)
             layout.addWidget(web_state)
-            for text, object_name, args, mutable in (
-                ("Preparar / login Web", "codexProfileWebSetup", ("terminal", row["id"], "--task", "web-setup"), False),
-                ("Abrir Web Desktop", "codexProfileWeb", ("open", row["id"], "--surface", "web"), False),
-                ("Criar atalhos", "codexProfileShortcuts", ("shortcuts", row["id"]), True),
-            ):
-                button = QPushButton(text)
-                button.setObjectName(object_name)
-                button.setProperty("profileId", row["id"])
-                button.clicked.connect(lambda _checked=False, args=args, text=text, mutable=mutable:
-                                       self._request(text, args, mutable=mutable))
-                if object_name == "codexProfileWeb":
-                    button.setEnabled(access["enabled"] and row["webConfigured"])
-                    button.setToolTip("Abre com ferramentas do host após validar login, túnel, conector e permissões.")
-                elif object_name == "codexProfileWebSetup":
-                    button.setEnabled(access["enabled"])
-                web_line.addWidget(button)
-            web_line.addStretch()
-            layout.addLayout(web_line)
-            tools_line = QHBoxLayout()
-            for text, action in (("Verificar conexão", "status"), ("Conectar ferramentas", "enable")):
-                tools_button = QPushButton(text)
-                tools_button.setObjectName("codexProfileWebTools" + action.title())
-                tools_button.setProperty("profileId", row["id"])
-                tools_button.setEnabled(access["enabled"] and (action == "status" or row["webConfigured"]))
-                tools_button.setToolTip("Conclua Preparar / login Web e registre permissões MCP e chave de túnel desta conta. "
-                                       "Verificar conexão não substitui um teste real de ferramenta.")
-                tools_button.clicked.connect(lambda _checked=False, row=row, action=action, text=text:
-                    self._request(text, ("web-tools", row["id"], "--action", action), mutable=action == "enable",
-                                  impact="Usa gates e chave de túnel registrados para esta conta no cofre; "
-                                         "não copia credenciais. Ferramentas respeitam sandbox e aprovações do host."))
-                tools_line.addWidget(tools_button)
-            tools_line.addStretch()
-            layout.addLayout(tools_line)
+            self._web_actions(layout, row, snapshot["desktopInstalled"])
             manage_line = QHBoxLayout()
             login = QPushButton("Login CLI")
             login.setObjectName("codexProfileLogin")
@@ -392,6 +462,12 @@ class CodexProfilesPanel(QWidget):
             edit.setObjectName("editCodexProfile")
             edit.clicked.connect(lambda _checked=False, row=row: self.edit_profile(row))
             manage_line.addWidget(edit)
+            shortcuts = QPushButton("Criar atalhos")
+            shortcuts.setObjectName("codexProfileShortcuts")
+            shortcuts.setProperty("profileId", row["id"])
+            shortcuts.clicked.connect(lambda _checked=False, row=row: self._request(
+                "Criar atalhos", ("shortcuts", row["id"]), mutable=True))
+            manage_line.addWidget(shortcuts)
             if row["id"] != "current":
                 archive = QPushButton("Arquivar")
                 archive.setObjectName("archiveCodexProfile")

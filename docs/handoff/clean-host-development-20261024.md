@@ -1,5 +1,37 @@
 # Continuidade PhaseZero em host limpo — 2026-10-24
 
+## Codex Web Full por padrão — 29/11/2026
+
+Incremento PXA-010 na branch `codex/clean-host-dev-bootstrap`, base
+`911400d`. **Contas e conexões → Contas Codex** guia a importação do
+AppImage, login no launcher, permissões, chave no cofre, conexão Full e
+teste de ferramenta. Full é a primeira escolha de preparação e abertura.
+A rota local de transporte pode ficar preparada enquanto Full está
+pendente. Somente Web é uma escolha do perfil.
+
+O checkout no Steam Deck (BigLinux x86_64) retornou `desiredMode=full`,
+`stage=off` e rota nativa intocada. O plano Desktop aponta
+`codex-desktop` ausente. O plano CLI tem checagem independente. Pin
+auditado mantido em 6.1.14. Pacote acima de 70 MB passa pela seleção
+manual. 6.2.0 exige aceitar o pacote candidato e fazer o aceite real
+de login, túnel, conector e ferramenta antes de promover o pin padrão.
+O teste de leitura usa um turno consentido. O sandbox do perfil governa
+as operações normais e a escrita tem aceite próprio.
+
+O Fôlego usa 256 MiB de RAM e 128 MiB de disco para a regressão focal,
+com um job no ambiente Qt gerenciado, offscreen. Os temporários de
+pytest ficam em diretório privado curto em disco para o socket Unix
+do teste de recuperação. A primeira execução com caminho longo confirmou
+o limite do socket e a regressão apontou o destino incorreto do AppImage
+candidato, corrigido para o diretório da nova versão antes da troca do pin.
+Lote focal de bridge, contas e painéis Qt: 167 passaram. Lote com
+inventário: 191 passaram e falhou a checagem de autoridade da ação
+`ai.opencode-install` na alteração paralela do OpenCode. O teste que
+mantém o Codex Web fora do catálogo passou. PR #132 observado em
+`36b1854`, com gates preexistentes do Arch, Python, Pester e shell em falha.
+Achados e próximos gates no [roadmap PXA-010](../roadmaps/apps-dev-ai-accounts-v1.md#pxa-010--jornada-privada-codex-web-com-full-por-padrão--2026-11-29)
+e na memória do projeto em `notes/codex-web-install-audit.md`.
+
 ## Antigravity App com ai-memory — 28/11/2026
 
 Base `3b5ddf87ef11f333b24c78d806f4b61890cb7852`, branch

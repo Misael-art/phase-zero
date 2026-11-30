@@ -76,6 +76,10 @@ def test_bridge_card_offers_the_everyday_commands_once_opted_in(qapp, monkeypatc
     requested = []
     page.action_requested.connect(requested.append)
     buttons = buttons_of(card)
+    page._on_status_ready("private.chatgpt-web.status", "", {
+        **STATUS, "stage": "tools-experimental", "upstreamMode": "full",
+        "eligibility": {"blockers": []}, "toolsGate": {"ready": True},
+    })
     # Same button styles as every other card on the page.
     assert {button.objectName() for button in buttons.values()} == {"primaryButton",
                                                                     "secondaryButton"}
@@ -87,7 +91,8 @@ def test_bridge_card_offers_the_everyday_commands_once_opted_in(qapp, monkeypatc
         "chatgptWebToolsOn": ("ai", "chatgpt-web", "tools", "enable"),
         "chatgptWebToolsOff": ("ai", "chatgpt-web", "tools", "disable"),
         "chatgptWebSmoke": ("ai", "chatgpt-web", "smoke"),
-        "chatgptWebUpdate": ("ai", "chatgpt-web", "update"),
+        "chatgptWebToolProbe": ("ai", "chatgpt-web", "tools", "test", "--acknowledge-turn"),
+        "chatgptWebUpdate": ("ai", "chatgpt-web", "update", "--package", "{input}"),
         "chatgptWebDisable": ("ai", "chatgpt-web", "disable"),
     }
     assert set(buttons) == set(expected)
@@ -99,10 +104,11 @@ def test_bridge_card_offers_the_everyday_commands_once_opted_in(qapp, monkeypatc
     assert by_name["chatgptWebOpen"].mutable is False
     assert by_name["chatgptWebTools"].mutable is False
     for name in ("chatgptWebSetup", "chatgptWebSmoke", "chatgptWebDisable", "chatgptWebUpdate",
-                 "chatgptWebToolsOn", "chatgptWebToolsOff"):
+                 "chatgptWebToolsOn", "chatgptWebToolsOff", "chatgptWebToolProbe"):
         action = by_name[name]
         assert action.mutable is True and action.impact
-        assert action.preview_args == ("ai", "chatgpt-web", "status")
+        command = ("update", "--check") if name == "chatgptWebUpdate" else ("status", "--summary")
+        assert action.preview_args == ("ai", "chatgpt-web", *command)
     assert "1 mensagem" in buttons["chatgptWebSmoke"].text()
     assert buttons["chatgptWebTools"].text() == "Ver requisitos"
     assert "~/.codex" in by_name["chatgptWebDisable"].impact
@@ -118,15 +124,14 @@ def test_bridge_card_reports_state_and_why_tools_are_blocked(qapp, monkeypatch, 
     state = card.findChild(QLabel, "chatgptWebState")
     tools = next(label for label in card.findChildren(QLabel)
                  if label.property("bridgeRole") == "tools")
-    assert "modelo Web ativo" in state.text() and "inicia com o login" in state.text()
-    assert state.property("state") == "success"
+    assert "Full pendente" in state.text() and state.property("state") == "warning"
     assert "bloqueado" in tools.text() and "Plus" in tools.text()
-    assert buttons_of(card)["chatgptWebOpen"].isEnabled()
+    assert not buttons_of(card)["chatgptWebOpen"].isEnabled()
 
     full_without_access = {**STATUS, "upstreamMode": "full"}
     page._on_status_ready("private.chatgpt-web.status", "", full_without_access)
     assert "bloqueada" in tools.text() and "Plus" in tools.text()
-    assert "ferramentas em verificação" in state.text()
+    assert "Full pendente" in state.text()
 
     full_without_proof = {**STATUS, "upstreamMode": "full",
                           "eligibility": {"blockers": []},

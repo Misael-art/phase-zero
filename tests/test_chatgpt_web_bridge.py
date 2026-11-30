@@ -168,7 +168,8 @@ def write_profile(profile: Path, signed_in: bool, auto_start: bool = True) -> No
     database = profile / SESSION_COOKIE_DB
     database.parent.mkdir(parents=True)
     connection = sqlite3.connect(database)
-    connection.execute("CREATE TABLE cookies (host_key TEXT, name TEXT)")
+    connection.execute("CREATE TABLE IF NOT EXISTS cookies (host_key TEXT, name TEXT)")
+    connection.execute("DELETE FROM cookies")
     if signed_in:
         connection.execute("INSERT INTO cookies VALUES ('.chatgpt.com', "
                            "'__Secure-next-auth.session-token')")
@@ -483,6 +484,7 @@ def test_desktop_refuses_when_route_is_inactive(host, monkeypatch):
     bridge, runner, _ = host
     configure(bridge, runner, route_active=False)
     runner.unit_active = True
+    monkeypatch.setattr(bridge, "executable", lambda _: "/usr/bin/codex-desktop")
 
     with pytest.raises(BridgeError) as error:
         bridge.desktop()
@@ -1004,6 +1006,7 @@ def ready_host(host, monkeypatch, mode: str = "browser-only"):
     config.write_text(json.dumps({**json.loads(config.read_text()), "mode": mode}))
     runner.unit_active = True
     runner.port_busy = True
+    write_profile(bridge.paths.launcher_data, signed_in=True, auto_start=False)
     (bridge.paths.codex_home / "auth.json").write_text("{}")
     monkeypatch.setattr(bridge_module.shutil, "which",
                         lambda name, path=None: f"/usr/bin/{name}")
@@ -1167,6 +1170,7 @@ def test_open_wrapper_fails_visibly_and_passes_the_mode_through(host, monkeypatc
 
 def test_shortcut_starts_a_stopped_bridge_before_opening_the_window(host, monkeypatch):
     bridge, runner, _ = installed_shortcuts(host, monkeypatch)
+    bridge.tools_disable()  # Explicit browser-only preference.
     bridge.shortcuts_install()
     runner.unit_active = False
     waits: list[float] = []
@@ -1334,7 +1338,7 @@ def test_tools_steps_explain_an_ineligible_plan_and_the_single_next_step(host, m
     title, body, critical = runner.notifications[-1]
     assert "com ferramentas" in title and critical is True
     assert "Plus" in body and "permissão MCP" in body
-    assert "ChatGPT Web no Codex" in body  # the browser-only shortcut still works
+    assert "Próximo passo" in body
     assert runner.spawned == []
 
 
@@ -1514,7 +1518,7 @@ def test_tools_check_trusts_tunnel_health_over_upstream_doctor(host, monkeypatch
     assert bridge.tools_check()["ready"] is True
 
     runner.tunnel = False
-    assert "túnel não respondeu pronto" in bridge.tools_check()["blockers"]
+    assert any("túnel indisponível" in item for item in bridge.tools_check()["blockers"])
     runner.tunnel = True
     runner.connector = {"ok": False, "detail": "launcher sem sessão ChatGPT"}
     assert any("conector" in item for item in bridge.tools_check()["blockers"])
@@ -1528,7 +1532,7 @@ def test_tools_enable_switches_to_full_and_rolls_back_on_failure(host, monkeypat
     bridge, runner, home = ready_host(host, monkeypatch)
     tools_gate_met(bridge)
     bridge.paths.runtime = home / "run" / "pz-chatgpt-web"
-    (bridge.paths.launcher_data / bridge_module.SESSION_COOKIE_DB).parent.mkdir(parents=True)
+    (bridge.paths.launcher_data / bridge_module.SESSION_COOKIE_DB).parent.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(bridge, "session_present", lambda profile: True)
     monkeypatch.setattr(bridge, "restart_launcher", lambda: None)
     config = bridge.paths.core_home / "config.json"
@@ -1550,7 +1554,7 @@ def test_tools_enable_switches_to_full_and_rolls_back_on_failure(host, monkeypat
     assert error.value.code == "usage"
 
     result = bridge.tools_enable(tunnel)
-    assert result["enabled"] and result["changed"] and result["sandbox"] == "read-only"
+    assert result["enabled"] and result["changed"] and result["sandbox"]["sandbox"] == "read-only"
     assert seen[0][:3] == ["--full", "--tunnel-id", tunnel]
     assert not (bridge.paths.runtime / "runtime-key").exists()  # wiped after setup
     assert bridge.load_state()["tunnelId"] == tunnel
@@ -1700,7 +1704,9 @@ def test_update_downloads_verifies_and_switches_pin(host, monkeypatch):
     name = serve_release(runner, "9.0.0", payload)
     runner.download_bytes = payload
     try:
-        assert bridge.update_check() == {"current": PINNED, "latest": "9.0.0", "available": True}
+        check = bridge.update_check()
+        assert (check["current"], check["latest"], check["available"]) == (PINNED, "9.0.0", True)
+        assert check["package"]["url"].endswith(f"/v9.0.0/{name}")
         result = bridge.update()
         assert result["update"] == "applied" and result["to"] == "9.0.0"
         assert runner.downloads[-1].endswith(f"/v9.0.0/{name}")
@@ -1735,6 +1741,133 @@ def test_update_rolls_back_pin_when_download_fails(host, monkeypatch):
         bridge.update()
     assert not bridge.paths.pin_file.exists() and bridge_module.PIN["version"] == PINNED
     assert bridge.paths.packages.name == PINNED
+
+
+def test_manual_download_import_and_update_verify_before_changing_the_pin(host, monkeypatch, tmp_path):
+    bridge, runner, _ = host
+    clean_preflight(monkeypatch, bridge)
+    payload = elf_payload()
+    asset = pin_payload(bridge, payload)
+    monkeypatch.setattr(bridge_module, "MANUAL_DOWNLOAD_BYTES", len(payload) - 1)
+    with pytest.raises(BridgeError) as error:
+        bridge.fetch()
+    assert error.value.code == "manual-download"
+    assert runner.downloads == []
+
+    source = tmp_path / "download.AppImage"
+    source.write_bytes(b"x" * len(payload))
+    with pytest.raises(BridgeError) as error:
+        bridge.import_package(source)
+    assert error.value.code == "hash-mismatch"
+    assert not bridge.paths.package(asset).exists()
+    source.write_bytes(payload)
+    assert bridge.import_package(source)["imported"] is True
+    assert bridge.import_package(source)["imported"] is False
+    assert bridge.paths.package(asset).stat().st_mode & 0o777 == 0o400
+    assert bridge.fetch()["downloaded"] is False
+
+    monkeypatch.undo()
+    clean_preflight(monkeypatch, bridge)
+    bridge.asset = Bridge.asset.__get__(bridge)
+    monkeypatch.setattr(bridge_module, "MANUAL_DOWNLOAD_BYTES", len(payload) - 1)
+    serve_release(runner, "9.0.0", payload)
+    with pytest.raises(BridgeError) as error:
+        bridge.update()
+    assert error.value.code == "manual-download"
+    assert "update --package" in str(error.value) and not bridge.paths.pin_file.exists()
+    source.write_bytes(b"x" * len(payload))
+    with pytest.raises(BridgeError) as error:
+        bridge.update(package=source)
+    assert error.value.code == "hash-mismatch" and not bridge.paths.pin_file.exists()
+    source.write_bytes(payload)
+    try:
+        assert bridge.update(package=source)["update"] == "applied"
+        assert bridge.package_state()["unpacked"] == "verified"
+        assert runner.downloads == []
+    finally:
+        bridge.paths.pin_file.unlink(missing_ok=True)
+        bridge_module.load_pin(bridge.paths.pin_root)
+
+
+def test_preflight_checks_only_the_requested_surface(host, monkeypatch):
+    bridge, _, _ = host
+    clean_preflight(monkeypatch, bridge)
+    monkeypatch.setattr(bridge, "executable", lambda name: "/usr/bin/codex" if name == "codex" else None)
+    assert "codex-desktop" not in bridge.preflight("cli")["blocked"]
+    assert "codex-desktop" in bridge.preflight("desktop")["blocked"]
+    assert bridge.plan("cli")["defaultMode"] == "full"
+    with pytest.raises(BridgeError) as error:
+        bridge.setup(target="desktop")
+    assert error.value.code == "desktop-missing"
+
+
+def test_guided_setup_reports_full_pending_instead_of_falling_back(host, monkeypatch):
+    bridge, runner, _ = ready_host(host, monkeypatch)
+    runner.launchers = [{"pid": 99, "managed": True}]
+    bridge.paths.descriptor.parent.mkdir(parents=True)
+    bridge.paths.descriptor.write_text(json.dumps({"pid": 99}))
+    bridge.package_state = lambda: {"state": "verified", "path": "x", "sha256": "x",
+                                    "unpacked": "verified"}
+    result = bridge.setup(login_wait=0, mode="full")
+    assert result["webReady"] and result["ready"] is False
+    assert result["blocker"]["code"] == "tools-not-ready"
+    assert bridge.default_desktop_mode() == "tools"
+    assert not runner.spawned
+    result = bridge.setup(login_wait=0, mode="browser-only")
+    assert result["ready"]
+    assert bridge.default_desktop_mode() == "web"
+
+
+def test_summary_reports_a_present_package_without_hashing_it(host, monkeypatch):
+    bridge, _, _ = host
+    asset = pin_payload(bridge, PAYLOAD)
+    package = bridge.paths.package(asset)
+    package.parent.mkdir(parents=True)
+    package.write_bytes(PAYLOAD)
+
+    def unexpected_hash(_):
+        pytest.fail("summary must not hash the AppImage or extracted files")
+
+    monkeypatch.setattr(bridge_module, "sha256_file", unexpected_hash)
+    result = bridge.status(summary=True)
+    assert result["package"]["state"] == "present-unchecked"
+    assert result["integrityChecked"] is False
+
+
+def test_full_probe_requires_consent_and_an_observed_read(host, monkeypatch):
+    bridge, runner, _ = ready_host(host, monkeypatch, mode="full")
+    tools_gate_met(bridge)
+    state = bridge.load_state()
+    state["tunnelId"] = "tunnel_" + "f" * 32
+    bridge.save_state(state)
+    assert bridge.default_desktop_mode() == "tools"
+    with pytest.raises(BridgeError) as error:
+        bridge.tools_test(False)
+    assert error.value.code == "turn-consent-required"
+    assert not (bridge.paths.root / "smoke").exists()
+
+    observe = False
+    original_run = runner.run
+
+    def codex_run(args, **kwargs):
+        if args[0] != "/usr/bin/codex":
+            return original_run(args, **kwargs)
+        scratch = Path(args[args.index("-C") + 1])
+        probe = scratch / "phasezero-probe.txt"
+        nonce = probe.read_text().strip()
+        assert nonce not in args[-1]
+        assert "--json" in args and args[args.index("--ask-for-approval") + 1] == "on-request"
+        Path(args[args.index("-o") + 1]).write_text(nonce)
+        event = {"type": "item.completed", "item": {"type": "command_execution", "exit_code": 0,
+                 "command": f"cat {probe.name}", "aggregated_output": nonce}}
+        return 0, json.dumps(event) if observe else "", ""
+
+    monkeypatch.setattr(runner, "run", codex_run)
+    assert bridge.tools_test(True)["ok"] is False
+    observe = True
+    assert bridge.tools_test(True)["ok"] is True
+    assert bridge.last_tool_test(bridge.load_state())["toolObserved"] is True
+    assert not list((bridge.paths.root / "smoke").glob("tool-test-*"))
 
 
 def prepare_stale_runtime(bridge, monkeypatch):
@@ -2011,11 +2144,11 @@ def test_setup_never_reports_ready_when_route_stayed_inactive(host):
     assert bridge.load_state()["updatePending"]["to"] == PINNED
 
 
-def test_fresh_conversation_per_turn_is_forced_once_with_a_backup(host):
+def test_fresh_conversation_workaround_only_applies_to_unset_automatic_6_1_17(host):
     bridge, runner, _ = host
     configure(bridge, runner, route_active=True)
     config = bridge.paths.core_home / "config.json"
-    config.write_text(json.dumps({"mode": "full", "experimentalFreshConversationPerTurn": False}))
+    config.write_text(json.dumps({"mode": "full", "releaseVersion": "6.1.17"}))
     original = config.read_bytes()
 
     assert bridge.ensure_fresh_conversation_per_turn() is True
@@ -2023,6 +2156,26 @@ def test_fresh_conversation_per_turn_is_forced_once_with_a_backup(host):
     backups = list(bridge.paths.journal.glob("core-config-pre-fresh-*.json"))
     assert [item.read_bytes() for item in backups] == [original]
     assert bridge.ensure_fresh_conversation_per_turn() is False
+
+    for settings in (
+        {"releaseVersion": "6.1.14"},
+        {"releaseVersion": "6.2.0"},
+        {"releaseVersion": "6.1.17", "browserInteractionMode": "manual"},
+        {"releaseVersion": "6.1.17", "experimentalFreshConversationPerTurn": False},
+        {"releaseVersion": "6.1.17", "browserInteractionMode": "manual",
+         "experimentalFreshConversationPerTurn": False},
+    ):
+        config.write_text(json.dumps({"mode": "full", **settings}))
+        before = config.read_bytes()
+        assert not bridge.ensure_fresh_conversation_per_turn()
+        assert config.read_bytes() == before
+    config.write_text(json.dumps({"mode": "full", "browserInteractionMode": "manual",
+                                  "experimentalFreshConversationPerTurn": True}))
+    before = config.read_bytes()
+    with pytest.raises(BridgeError) as error:
+        bridge.ensure_fresh_conversation_per_turn()
+    assert error.value.code == "fresh-conversation-conflict"
+    assert config.read_bytes() == before
 
 
 def test_composer_compat_unit_is_bound_to_the_launcher(host):
