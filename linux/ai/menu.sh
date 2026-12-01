@@ -170,6 +170,7 @@ PhaseZero AI Linux
 8. Install/update Claude Desktop
 9. Install/update Qwen Code Desktop
 G. Google Antigravity
+K. Grok Build · instalação e ai-memory
 X. Repair Codex Desktop update
 D. Desktop apps status
 S. Enable desktop auto-updates
@@ -188,6 +189,28 @@ A. Setup all AI tools
 EOF
 }
 
+grok_build_menu() {
+    local manager="$PZ_ROOT/linux/ai/grok_build.py" plan version answer
+    plan="$(python3 "$manager" plan)" || { jq -r '.error' <<< "$plan" >&2; return 0; }
+    jq -r '
+        if .installed then "Grok Build instalado. MCP " +
+            (if .memoryRegistered then "registrado" else "pendente" end) + " · hooks " +
+            (if .hooksRegistered then "registrados" else "pendentes" end)
+        else .package | "Grok Build \(.version) · \(.size) bytes\nOrigem: \(.url)\nDestino: \(.destination)\nMD5 da xAI: \(.md5)" +
+            (if .manual then "\nBaixe o arquivo em Downloads antes de continuar." else "" end)
+        end
+    ' <<< "$plan"
+    printf 'Instalar Grok Build ou configurar ai-memory? [s/N] '
+    read -r answer
+    [[ "$answer" =~ ^[Ss]$ ]] || return 0
+    version="$(jq -r '.package.version // empty' <<< "$plan")"
+    if [ -n "$version" ]; then
+        python3 "$manager" install --version "$version" || pz_warn "Preparação do Grok Build pendente."
+    else
+        python3 "$manager" configure || pz_warn "Configuração do ai-memory pendente."
+    fi
+}
+
 while true; do
     menu_text
     printf 'Select: '
@@ -203,6 +226,7 @@ while true; do
         8) run_action install-claude-desktop ;;
         9) run_action install-qwen-desktop ;;
         G|g) antigravity_menu ;;
+        K|k) grok_build_menu ;;
         R|r) run_action router-menu ;;
         X|x) run_action repair-codex-desktop ;;
         O|o) run_action odysseus-menu ;;

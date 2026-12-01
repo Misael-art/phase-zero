@@ -1,5 +1,20 @@
 # Continuidade PhaseZero em host limpo — 2026-10-24
 
+## Grok Build e ai-memory no Deck — 2026-12-01
+
+Base `58e4f9a`. PhaseZero detectava Grok Build, mas faltava entrada de
+instalação. **IA → K. Grok Build** usa `linux/pz ai grok-build` para
+planejar, instalar e retomar configuração com o adaptador oficial de
+ai-memory. Pacote estável Linux x86_64 1.0.97, 61.883.184 bytes, checksum
+MD5 do objeto xAI `PcT9FDEhlmH3Mkkvvsurjg==`. Sem alteração de PATH
+global: destino `~/.local/bin/grok`. Testes focais passaram (2), além
+de Bash syntax, diff check e cancelamento da confirmação no menu.
+
+O ai-memory 3.3.1 instalou MCP, nove eventos de hook e a regra de
+handoff. Uma sonda MCP no endereço escrito para Grok listou 25
+ferramentas e confirmou `memory_status` no escopo PhaseZero. Login,
+consulta e execução dos hooks em conversa real exigem sessão xAI.
+
 ## Codex Web Full por padrão — 29/11/2026
 
 Incremento PXA-010 na branch `codex/clean-host-dev-bootstrap`, base

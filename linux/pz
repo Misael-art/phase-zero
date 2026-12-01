@@ -169,6 +169,7 @@ Usage:
   pz ai desktop install-qwen   Install official Qwen Code Desktop AppImage
   pz ai desktop plan-antigravity   Show the official Antigravity App import plan
   pz ai desktop install-antigravity [archive]  Import Antigravity and wire ai-memory
+  pz ai grok-build (status|plan|install|configure)  Manage Grok Build and ai-memory
   pz ai desktop repair-codex   Repair failed Codex Desktop local update
   pz ai codex status           Compare Codex CLI and background service versions
   pz ai codex update           Update both through official Codex installer; may interrupt tasks
@@ -725,6 +726,10 @@ cmd_ai() {
             shift
             bash "$PZ_ROOT/linux/ai/setup-codex.sh" "${@:-status}"
             ;;
+        grok-build)
+            shift
+            python3 "$PZ_ROOT/linux/ai/grok_build.py" "$@"
+            ;;
         chatgpt-web)
             # Experimental and opt-in (PXA-010): kept out of help and catalog on purpose.
             shift
@@ -791,6 +796,7 @@ cmd_ai() {
             [ -z "$target" ] && target="all"
             case "$target" in
                 codex)    bash "$PZ_ROOT/linux/ai/setup-codex.sh" ;;
+                grok-build) python3 "$PZ_ROOT/linux/ai/grok_build.py" install "${@:3}" ;;
                 ollama)   bash "$PZ_ROOT/linux/ai/setup-ollama.sh" ;;
                 webui)    bash "$PZ_ROOT/linux/ai/setup-open-webui.sh" ;;
                 claude)   bash "$PZ_ROOT/linux/ai/setup-claude-code.sh" install --yes ;;
