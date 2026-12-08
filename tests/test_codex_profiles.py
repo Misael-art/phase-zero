@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from io import StringIO
 import os
 from pathlib import Path
 import subprocess
@@ -12,7 +13,7 @@ from unittest.mock import patch
 
 import pytest
 
-from linux.ai.codex_profiles import CodexProfiles, ProfileError
+from linux.ai.codex_profiles import DOT_SHORTCUT_NAME, CodexProfiles, ProfileError, main
 from linux.ai.chatgpt_web_bridge import BridgeError, DEFAULT_PORT, UNIT_NAME, Runner
 
 
@@ -25,6 +26,45 @@ def manager(tmp_path, monkeypatch):
                        "XDG_CACHE_HOME": str(home / "cache"), "XDG_RUNTIME_DIR": str(tmp_path / "runtime")}.items():
         monkeypatch.setenv(key, value)
     return CodexProfiles()
+
+
+def test_dot_shortcut_uses_localized_desktop_and_keeps_url_out_of_cli_output(manager, monkeypatch, capsys):
+    desktop = manager.home / "Área de trabalho"
+    desktop.mkdir()
+    manager.config.mkdir()
+    (manager.config / "user-dirs.dirs").write_text('XDG_DESKTOP_DIR="$HOME/Área de trabalho"\n')
+    url = "https://chatgpt.com/c/11111111-2222-3333-4444-555555555555"
+    monkeypatch.setattr(sys, "stdin", StringIO(url + "\n"))
+    assert main(["--redacted", "dot-shortcut"]) == 0
+    assert url not in capsys.readouterr().out
+    shortcut = desktop / f"{DOT_SHORTCUT_NAME}.desktop"
+    assert shortcut.read_text().splitlines() == [
+        "[Desktop Entry]", "Type=Link", f"Name={DOT_SHORTCUT_NAME}",
+        "Icon=network-server", f"URL={url}", "X-PhaseZero-Managed=codex-dot",
+    ]
+    assert shortcut.stat().st_mode & 0o777 == 0o600
+    assert CodexProfiles().dot_conversation() == url
+    assert not manager.root.exists()
+
+
+def test_dot_shortcut_rejects_control_links_and_preserves_an_existing_item(manager):
+    manager.desktop_dir().mkdir()
+    url = "https://chatgpt.com/c/11111111-2222-3333-4444-555555555555"
+    for invalid in (url + "?control=placeholder", url + "#fragment", url.replace("/c/", "/share/"),
+                    url.replace("chatgpt.com", "example.com"), url + "\nURL=https://example.com"):
+        with pytest.raises(ProfileError, match="conversa privada"):
+            manager.save_dot_shortcut(invalid)
+    shortcut = manager.dot_shortcut_path()
+    assert not shortcut.exists()
+    shortcut.write_text("atalho do usuário")
+    with pytest.raises(ProfileError, match="Já existe"):
+        manager.save_dot_shortcut(url)
+    assert shortcut.read_text() == "atalho do usuário"
+    shortcut.unlink()
+    shortcut.symlink_to(manager.home / "outro")
+    with pytest.raises(ProfileError, match="Já existe"):
+        manager.save_dot_shortcut(url)
+    assert shortcut.is_symlink() and not shortcut.exists()
 
 
 def test_status_is_read_only_and_preserves_existing_accounts(manager):

@@ -39,6 +39,11 @@ for _index in range(61):
     _rgb = colorsys.hsv_to_rgb((_index * 0.61803398875 + 0.02) % 1, 0.72, 0.78)
     COLORS[f"cor-{_index + 5:02d}"] = '#' + ''.join(f'{round(c * 255):02x}' for c in _rgb)
 PROFILE_ID = re.compile(r"pz-[0-9a-f]{12}\Z")
+DOT_HOME_URL = "https://chatgpt.com/dots/home"
+DOT_SHORTCUT_NAME = "Mem · Computador na nuvem"
+DOT_CONVERSATION = re.compile(
+    r"https://chatgpt\.com/c/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+)
 CURRENT = {"id": "current", "label": "Principal", "color": "azul", "slot": 0}
 MAX_PROFILES = 64
 WEB_COLORS = {}
@@ -94,6 +99,11 @@ def _write(path: Path, text: str, mode: int = 0o600) -> None:
 def _desktop_exec_path(path: Path) -> str:
     # Desktop Entry Exec has its own quoting, distinct from shell quoting.
     return str(path).replace("\\", "\\\\\\\\").replace('"', '\\\\"').replace("`", "\\\\`").replace("$", "\\\\$").replace("%", "%%")
+
+
+def _dot_shortcut_text(url: str) -> str:
+    return (f"[Desktop Entry]\nType=Link\nName={DOT_SHORTCUT_NAME}\n"
+            f"Icon=network-server\nURL={url}\nX-PhaseZero-Managed=codex-dot\n")
 
 
 class CodexProfiles:
@@ -779,6 +789,39 @@ class CodexProfiles:
         match = re.search(r'(?m)^XDG_DESKTOP_DIR="([^"]+)"', text)
         return Path(match.group(1).replace("$HOME", str(self.home))) if match else self.home / "Desktop"
 
+    def dot_shortcut_path(self) -> Path:
+        desktop = self.desktop_dir()
+        if not desktop.is_absolute() or desktop == self.home or not desktop.is_dir():
+            raise ProfileError("A pasta Área de trabalho não está disponível.")
+        return desktop / f"{DOT_SHORTCUT_NAME}.desktop"
+
+    def dot_conversation(self) -> str | None:
+        path = self.dot_shortcut_path()
+        try:
+            if not stat.S_ISREG(path.lstat().st_mode):
+                raise ProfileError("Já existe um item com esse nome na Área de trabalho.")
+            with path.open(encoding="utf-8") as handle:
+                content = handle.read(1024)
+        except FileNotFoundError:
+            return None
+        except (OSError, UnicodeError):
+            raise ProfileError("Não foi possível ler o atalho do Mem na Área de trabalho.") from None
+        match = re.search(r"(?m)^URL=(.+)$", content)
+        if match and DOT_CONVERSATION.fullmatch(match[1]) and content == _dot_shortcut_text(match[1]):
+            return match[1]
+        raise ProfileError("Já existe um item com esse nome na Área de trabalho. Renomeie-o para criar o atalho.")
+
+    def save_dot_shortcut(self, value: str) -> None:
+        url = value.strip()
+        if len(value) >= 1024 or not DOT_CONVERSATION.fullmatch(url):
+            raise ProfileError("Use o endereço da conversa privada do ChatGPT, com /c/ e sem parâmetros.")
+        path = self.dot_shortcut_path()
+        self.dot_conversation()
+        try:
+            _write(path, _dot_shortcut_text(url))
+        except OSError:
+            raise ProfileError("Não foi possível gravar o atalho do Mem na Área de trabalho.") from None
+
     def shortcuts(self, profile_id: str, *, existing_only: bool = False) -> dict:
         row = self.require_active(profile_id)
         self.sync_appearance(row)
@@ -1013,6 +1056,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--redacted", action="store_true", help="omite identificação local na saída")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("list")
+    sub.add_parser("dot-shortcut", help="cria o atalho do Mem a partir do endereço recebido pela entrada padrão")
     sub.add_parser("install-panel-shortcut")
     organize = sub.add_parser('organize')
     organize.add_argument('--dry-run', action='store_true')
@@ -1086,6 +1130,9 @@ def main(argv: list[str] | None = None) -> int:
                 raise ProfileError("Informe apelido pelo painel ou --label.")
         if args.command == "list":
             result = manager.status()
+        elif args.command == "dot-shortcut":
+            manager.save_dot_shortcut(sys.stdin.read(1024))
+            result = {"ok": True, "installed": True}
         elif args.command == "install-panel-shortcut":
             result = manager.install_panel_shortcut()
         elif args.command == 'organize':
@@ -1236,7 +1283,7 @@ def main(argv: list[str] | None = None) -> int:
             if "preflight" in result:
                 summary["blocked"] = result["preflight"]["blocked"]
             result = {"ok": True, **summary}
-        else:
+        elif args.command != "dot-shortcut":
             summary = {key: result[key] for key in ('removed', 'selected', 'dryRun',
                        'primaryPreserved', 'primaryWebPreserved', 'remoteRevocation',
                        'accounts', 'organized', 'hiddenDuplicates', 'visibleLaunchersPerActiveAccount',

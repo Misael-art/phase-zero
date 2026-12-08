@@ -6,14 +6,14 @@ import json
 import re
 from xml.etree import ElementTree
 
-from PySide6.QtCore import Signal, Qt, QTimer, QSignalBlocker
-from PySide6.QtGui import QPixmap, QPainter, QColor, QIcon, QPainterPath, QLinearGradient, QPalette
+from PySide6.QtCore import Signal, Qt, QTimer, QSignalBlocker, QUrl
+from PySide6.QtGui import QPixmap, QPainter, QColor, QIcon, QPainterPath, QLinearGradient, QPalette, QDesktopServices
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QDialogButtonBox, QFormLayout, QFrame, QGridLayout, QHBoxLayout,
     QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget, QScrollArea,
 )
 
-from linux.ai.codex_profiles import COLORS, WEB_COLORS, CodexProfiles, ProfileError
+from linux.ai.codex_profiles import COLORS, DOT_HOME_URL, DOT_SHORTCUT_NAME, WEB_COLORS, CodexProfiles, ProfileError
 from linux.ai.chatgpt_web_bridge import PLAN_MCP_CAPABILITY, PLAN_SOURCE
 from .models import ActionParameter, ActionSpec
 
@@ -88,6 +88,105 @@ class CodexProfileDialog(QDialog):
         layout.addWidget(buttons)
 
 
+class DotAccessPanel(QWidget):
+    def __init__(self, parent=None, *, manager=None):
+        super().__init__(parent)
+        self.setObjectName("dotAccessPanel")
+        self.manager = manager if manager is not None else CodexProfiles()
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        heading = QLabel("Dot · Computador na nuvem")
+        heading.setObjectName("cardTitle")
+        layout.addWidget(heading)
+        details = QLabel("No ChatGPT, abra o perfil do Dot e vá a Computadores para visualizar a máquina.")
+        details.setWordWrap(True)
+        layout.addWidget(details)
+        self.status = QLabel()
+        self.status.setTextFormat(Qt.PlainText)
+        self.status.setWordWrap(True)
+        self.status.setObjectName("dotAccessStatus")
+        layout.addWidget(self.status)
+        actions = QHBoxLayout()
+        self.open_button = QPushButton()
+        self.open_button.setObjectName("openDot")
+        self.open_button.clicked.connect(self.open_dot)
+        actions.addWidget(self.open_button)
+        self.save_button = QPushButton()
+        self.save_button.setObjectName("saveDotShortcut")
+        self.save_button.clicked.connect(self.edit_shortcut)
+        actions.addWidget(self.save_button)
+        actions.addStretch()
+        layout.addLayout(actions)
+        self.refresh()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.refresh()
+
+    def refresh(self):
+        self.has_shortcut = False
+        try:
+            self.has_shortcut = self.manager.dot_conversation() is not None
+            self.status.setText("Atalho disponível na Área de trabalho." if self.has_shortcut
+                                else "Adicione o endereço privado do Mem para criar o atalho.")
+            self.save_button.setEnabled(True)
+        except (ProfileError, OSError) as error:
+            self.status.setText(str(error))
+            self.save_button.setEnabled(False)
+        self.open_button.setText("Abrir conversa" if self.has_shortcut else "Abrir Dot no ChatGPT")
+        self.save_button.setText("Atualizar atalho" if self.has_shortcut else "Criar atalho")
+
+    def open_dot(self):
+        url = DOT_HOME_URL
+        if self.has_shortcut:
+            try:
+                url = self.manager.dot_conversation()
+            except (ProfileError, OSError) as error:
+                self.status.setText(str(error))
+                return
+        if not url:
+            self.refresh()
+        elif not QDesktopServices.openUrl(QUrl(url)):
+            self.status.setText("Não foi possível abrir o navegador padrão.")
+
+    def edit_shortcut(self):
+        dialog = QDialog(self)
+        dialog.setWindowTitle(DOT_SHORTCUT_NAME)
+        layout = QVBoxLayout(dialog)
+        hint = QLabel("Cole o endereço da conversa privada que você abriu no ChatGPT. "
+                      "O atalho usa a sessão do navegador padrão.")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        field = QLineEdit()
+        field.setObjectName("dotConversationUrl")
+        field.setMaxLength(1024)
+        field.setAccessibleName("Endereço privado da conversa")
+        field.setPlaceholderText("https://chatgpt.com/c/…")
+        layout.addWidget(field)
+        error_label = QLabel()
+        error_label.setTextFormat(Qt.PlainText)
+        error_label.setWordWrap(True)
+        layout.addWidget(error_label)
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        layout.addWidget(buttons)
+
+        def save():
+            try:
+                self.manager.save_dot_shortcut(field.text())
+            except (ProfileError, OSError) as error:
+                error_label.setText(str(error))
+                field.setFocus()
+                return
+            dialog.accept()
+
+        buttons.accepted.connect(save)
+        buttons.rejected.connect(dialog.reject)
+        field.setFocus()
+        if dialog.exec() == QDialog.Accepted:
+            self.refresh()
+        dialog.deleteLater()
+
+
 class CodexProfilesPanel(QWidget):
     action_requested = Signal(object)
 
@@ -107,6 +206,8 @@ class CodexProfilesPanel(QWidget):
                       "Navegador abre Codex no site. Não há alternância automática de contas.")
         note.setWordWrap(True)
         self._layout.addWidget(note)
+        if sys.platform == "linux":
+            self._layout.addWidget(DotAccessPanel(self, manager=self.manager))
         actions = QHBoxLayout()
         add = QPushButton("＋ Adicionar conta Codex")
         add.setObjectName("addCodexProfile")

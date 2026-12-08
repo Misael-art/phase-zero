@@ -1,5 +1,23 @@
 # Continuidade PhaseZero em host limpo — 2026-10-24
 
+## Computador do Dot em Codex e Codex Web — 2026-12-07
+
+Base `066f371`. A seção **Dot · Computador na nuvem** está em
+**Contas e conexões → Contas Codex** e no cartão **ChatGPT Web no Codex**
+em **IA & Dev**. Abre o Dot no navegador padrão. Ao fornecer o endereço
+privado da conversa, cria **Mem · Computador na nuvem** na pasta XDG da
+Área de trabalho. O endereço fica somente no atalho local, com modo 0600.
+O painel aceita permalink `https://chatgpt.com/c/…` com UUID e mantém
+o controle da máquina no perfil do Dot, em **Computadores**.
+
+No Deck/BigLinux, cinco testes focados passaram com Qt offscreen. Um
+atalho descartável do mesmo tipo passou `desktop-file-validate`, abriu
+a documentação esperada no Brave padrão pelo KDE e foi removido.
+O perfil Brave conectado mostrou a apresentação inicial do Dot, sem o
+Mem. A abertura da máquina e o atalho definitivo aguardam a conversa
+privada no perfil correto. O Fôlego adiou uma rodada maior por carga
+concorrente, RAM e paginação. RTK indisponível neste host.
+
 ## Grok Build e ai-memory no Deck — 2026-12-01
 
 Base `58e4f9a`. PhaseZero detectava Grok Build, mas faltava entrada de

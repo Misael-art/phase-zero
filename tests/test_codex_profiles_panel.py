@@ -6,10 +6,10 @@ from unittest.mock import patch
 import pytest
 import json
 from PySide6.QtCore import QObject, Signal, QEvent
-from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QDialog
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QDialog, QDialogButtonBox, QLineEdit
 
-from linux.ai.codex_profiles import CodexProfiles
-from linux.ui_native.codex_profiles_panel import CodexProfilesPanel, CodexProfileDialog
+from linux.ai.codex_profiles import DOT_HOME_URL, CodexProfiles
+from linux.ui_native.codex_profiles_panel import CodexProfilesPanel, CodexProfileDialog, DotAccessPanel
 
 
 class Runner(QObject):
@@ -33,6 +33,39 @@ def panel(tmp_path, monkeypatch):
     app.sendPostedEvents(None, QEvent.DeferredDelete)
 
 
+def test_dot_panel_reopens_the_saved_conversation_in_the_default_browser(panel):
+    widget, manager, _a, _b, _app = panel
+    manager.desktop_dir().mkdir(parents=True)
+    dot = widget.findChild(DotAccessPanel)
+    dot.refresh()
+    url = "https://chatgpt.com/c/11111111-2222-3333-4444-555555555555"
+
+    def fill_shortcut(dialog):
+        field = dialog.findChild(QLineEdit, "dotConversationUrl")
+        save = dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.Save)
+        field.setText(url + "?control=placeholder")
+        save.click()
+        assert dialog.result() != QDialog.Accepted
+        assert manager.dot_conversation() is None
+        field.setText(url)
+        save.click()
+        return dialog.result()
+
+    with patch("linux.ui_native.codex_profiles_panel.QDesktopServices.openUrl", return_value=True) as open_url:
+        dot.open_button.click()
+        assert open_url.call_args.args[0].toString() == DOT_HOME_URL
+        assert dot.save_button.text() == "Criar atalho"
+        with patch.object(QDialog, "exec", fill_shortcut):
+            dot.save_button.click()
+        assert dot.save_button.text() == "Atualizar atalho"
+        dot.open_button.click()
+        assert open_url.call_args.args[0].toString() == url
+        manager.dot_shortcut_path().unlink()
+        dot.open_button.click()
+        assert open_url.call_count == 2
+        assert dot.open_button.text() == "Abrir Dot no ChatGPT"
+
+
 def test_each_button_dispatches_its_own_profile_without_switching_accounts(panel):
     widget, _manager, a, b, _app = panel
     actions = []
@@ -44,6 +77,24 @@ def test_each_button_dispatches_its_own_profile_without_switching_accounts(panel
     assert actions[0].args == ("ai", "codex-profiles", "--redacted", "open", a["id"], "--surface", "desktop")
     assert actions[1].args == ("ai", "codex-profiles", "--redacted", "open", b["id"], "--surface", "desktop")
     assert all(not action.elevated for action in actions)
+
+
+def test_codex_web_card_uses_the_same_desktop_shortcut(panel):
+    from linux.ui_native.pages.ai_dev import AiDevPage
+
+    widget, manager, _a, _b, _app = panel
+    manager.desktop_dir().mkdir(parents=True)
+    manager.save_dot_shortcut("https://chatgpt.com/c/11111111-2222-3333-4444-555555555555")
+
+    class WebCard:
+        _bridge_buttons = {}
+
+    with patch("linux.ui_native.pages.ai_dev._bridge_opted_in", return_value=True):
+        card = AiDevPage._build_bridge_card(WebCard())
+    assert card.findChild(DotAccessPanel).open_button.text() == "Abrir conversa"
+    widget.findChild(DotAccessPanel).refresh()
+    assert widget.findChild(DotAccessPanel).open_button.text() == "Abrir conversa"
+    card.close()
 
 
 def test_privacy_hides_labels_and_ids_and_archived_profile_only_offers_restore(panel):

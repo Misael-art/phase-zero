@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 
 from PySide6.QtCore import Qt
@@ -11,6 +12,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..command_runner import CommandRunner
+from ..codex_profiles_panel import DotAccessPanel
 from ..models import ActionParameter, ActionSpec
 from ..widgets import SectionHeader, themed_icon
 from .antigravity import CONFIGURE_ID as ANTIGRAVITY_CONFIGURE_ID, INSTALL_ID as ANTIGRAVITY_INSTALL_ID
@@ -949,6 +951,8 @@ class AiDevPage(BasePage):
             actions.addWidget(button, index // 3, index % 3)
         actions.setColumnStretch(2, 1)
         layout.addLayout(actions)
+        if sys.platform == "linux":
+            layout.addWidget(DotAccessPanel(card))
         card.setVisible(_bridge_opted_in())
         self.bridge_card = card
         return card
