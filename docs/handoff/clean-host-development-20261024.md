@@ -1,22 +1,24 @@
 # Continuidade PhaseZero em host limpo — 2026-10-24
 
-## Computador do Dot em Codex e Codex Web — 2026-12-07
+## Computador do Dot em Codex e Codex Web — 2026-12-08
 
 Base `066f371`. A seção **Dot · Computador na nuvem** está em
 **Contas e conexões → Contas Codex** e no cartão **ChatGPT Web no Codex**
 em **IA & Dev**. Abre o Dot no navegador padrão. Ao fornecer o endereço
 privado da conversa, cria **Mem · Computador na nuvem** na pasta XDG da
 Área de trabalho. O endereço fica somente no atalho local, com modo 0600.
-O painel aceita permalink `https://chatgpt.com/c/…` com UUID e mantém
-o controle da máquina no perfil do Dot, em **Computadores**.
+O painel aceita o permalink observado `https://chatgpt.com/dots/<UUID>~<id-hex>`
+e mantém compatibilidade com os endereços privados `/c/<UUID>`.
 
-No Deck/BigLinux, cinco testes focados passaram com Qt offscreen. Um
-atalho descartável do mesmo tipo passou `desktop-file-validate`, abriu
-a documentação esperada no Brave padrão pelo KDE e foi removido.
-O perfil Brave conectado mostrou a apresentação inicial do Dot, sem o
-Mem. A abertura da máquina e o atalho definitivo aguardam a conversa
-privada no perfil correto. O Fôlego adiou uma rodada maior por carga
-concorrente, RAM e paginação. RTK indisponível neste host.
+No Deck/BigLinux, seis testes focados passaram com Qt offscreen.
+`dot-shortcut` criou o atalho definitivo, validado com
+`desktop-file-validate`. O KDE abriu o endereço esperado no Brave
+padrão. O ChatGPT redirecionou para a apresentação do Dot, pois a conta
+da conversa não estava entre as contas conectadas no Brave.
+Na conta da conversa, o menu **Mais → Abrir navegador** exibiu
+**Navegador ao vivo**, com o Dot no controle. Para concluir o teste
+autenticado do atalho, entrar nessa mesma conta no Brave e reabrir pelo
+KDE. RTK indisponível neste host.
 
 ## Grok Build e ai-memory no Deck — 2026-12-01
 

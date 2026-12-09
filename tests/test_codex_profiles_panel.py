@@ -38,7 +38,7 @@ def test_dot_panel_reopens_the_saved_conversation_in_the_default_browser(panel):
     manager.desktop_dir().mkdir(parents=True)
     dot = widget.findChild(DotAccessPanel)
     dot.refresh()
-    url = "https://chatgpt.com/c/11111111-2222-3333-4444-555555555555"
+    url = "https://chatgpt.com/dots/11111111-2222-3333-4444-555555555555~0123456789abcdef0123456789abcdef"
 
     def fill_shortcut(dialog):
         field = dialog.findChild(QLineEdit, "dotConversationUrl")

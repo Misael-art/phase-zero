@@ -28,12 +28,15 @@ def manager(tmp_path, monkeypatch):
     return CodexProfiles()
 
 
-def test_dot_shortcut_uses_localized_desktop_and_keeps_url_out_of_cli_output(manager, monkeypatch, capsys):
+@pytest.mark.parametrize("url", (
+    "https://chatgpt.com/c/11111111-2222-3333-4444-555555555555",
+    "https://chatgpt.com/dots/11111111-2222-3333-4444-555555555555~0123456789abcdef0123456789abcdef",
+))
+def test_dot_shortcut_uses_localized_desktop_and_keeps_url_out_of_cli_output(manager, monkeypatch, capsys, url):
     desktop = manager.home / "Área de trabalho"
     desktop.mkdir()
     manager.config.mkdir()
     (manager.config / "user-dirs.dirs").write_text('XDG_DESKTOP_DIR="$HOME/Área de trabalho"\n')
-    url = "https://chatgpt.com/c/11111111-2222-3333-4444-555555555555"
     monkeypatch.setattr(sys, "stdin", StringIO(url + "\n"))
     assert main(["--redacted", "dot-shortcut"]) == 0
     assert url not in capsys.readouterr().out
@@ -49,8 +52,9 @@ def test_dot_shortcut_uses_localized_desktop_and_keeps_url_out_of_cli_output(man
 
 def test_dot_shortcut_rejects_control_links_and_preserves_an_existing_item(manager):
     manager.desktop_dir().mkdir()
-    url = "https://chatgpt.com/c/11111111-2222-3333-4444-555555555555"
-    for invalid in (url + "?control=placeholder", url + "#fragment", url.replace("/c/", "/share/"),
+    url = "https://chatgpt.com/dots/11111111-2222-3333-4444-555555555555~0123456789abcdef0123456789abcdef"
+    for invalid in (url + "?control=placeholder", url + "#fragment", url.replace("/dots/", "/share/"),
+                    url + "/browser", "https://chatgpt.com/dots/home",
                     url.replace("chatgpt.com", "example.com"), url + "\nURL=https://example.com"):
         with pytest.raises(ProfileError, match="conversa privada"):
             manager.save_dot_shortcut(invalid)

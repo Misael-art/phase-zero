@@ -41,8 +41,9 @@ for _index in range(61):
 PROFILE_ID = re.compile(r"pz-[0-9a-f]{12}\Z")
 DOT_HOME_URL = "https://chatgpt.com/dots/home"
 DOT_SHORTCUT_NAME = "Mem · Computador na nuvem"
+CHATGPT_UUID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 DOT_CONVERSATION = re.compile(
-    r"https://chatgpt\.com/c/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+    rf"https://chatgpt\.com/(?:c/{CHATGPT_UUID}|dots/{CHATGPT_UUID}~[0-9a-f]{{32}})"
 )
 CURRENT = {"id": "current", "label": "Principal", "color": "azul", "slot": 0}
 MAX_PROFILES = 64
@@ -814,7 +815,7 @@ class CodexProfiles:
     def save_dot_shortcut(self, value: str) -> None:
         url = value.strip()
         if len(value) >= 1024 or not DOT_CONVERSATION.fullmatch(url):
-            raise ProfileError("Use o endereço da conversa privada do ChatGPT, com /c/ e sem parâmetros.")
+            raise ProfileError("Use o endereço da conversa privada do Dot no ChatGPT, sem parâmetros ou fragmentos.")
         path = self.dot_shortcut_path()
         self.dot_conversation()
         try:

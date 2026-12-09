@@ -161,7 +161,7 @@ class DotAccessPanel(QWidget):
         field.setObjectName("dotConversationUrl")
         field.setMaxLength(1024)
         field.setAccessibleName("Endereço privado da conversa")
-        field.setPlaceholderText("https://chatgpt.com/c/…")
+        field.setPlaceholderText("https://chatgpt.com/dots/…")
         layout.addWidget(field)
         error_label = QLabel()
         error_label.setTextFormat(Qt.PlainText)
