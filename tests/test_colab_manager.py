@@ -14,7 +14,7 @@ pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux Colab int
 
 ROOT = Path(__file__).resolve().parents[1]
 PZ = [str(ROOT / "linux/pz"), "ai", "colab"]
-AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth?state=fixture-only"
+AUTH_URL = "https://accounts.google.com/o/oauth2/auth?state=fixture-only"
 
 CLI = r'''#!/usr/bin/env python3
 import json
@@ -37,7 +37,7 @@ active = state / "active"
 mode = os.environ.get("COLAB_TEST_CASE")
 if command == "usage":
     if not (state / "authorized").exists():
-        print("  https://accounts.google.com/o/oauth2/v2/auth?state=fixture-only", flush=True)
+        print("  https://accounts.google.com/o/oauth2/auth?state=fixture-only", flush=True)
         print("Enter the authorization code: ", end="", flush=True)
         if sys.stdin.readline().strip() != "one-time-oauth-fixture":
             sys.exit(1)
@@ -118,6 +118,16 @@ def wait_for(predicate, app=None):
         if app:
             app.processEvents()
         time.sleep(0.025)
+
+
+def test_oauth_accepts_official_paths_only():
+    from linux.ai.colab_manager import oauth_url
+
+    assert oauth_url(f"  {AUTH_URL}\n") == AUTH_URL
+    v2_url = AUTH_URL.replace("/oauth2/auth", "/oauth2/v2/auth")
+    assert oauth_url(v2_url) == v2_url
+    assert oauth_url(AUTH_URL.replace("accounts.google.com", "accounts.google.com.invalid")) is None
+    assert oauth_url(AUTH_URL.replace("/oauth2/auth", "/unexpected")) is None
 
 
 def test_consent_and_timer_precede_allocation(provider, monkeypatch):

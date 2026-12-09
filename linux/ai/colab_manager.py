@@ -58,7 +58,7 @@ def find_tool(name: str) -> str | None:
 def oauth_url(output: str) -> str | None:
     for value in re.findall(r"^\s*(https://accounts\.google\.com/\S+)\s*$", output, re.M):
         url = urlsplit(value)
-        if url.netloc == "accounts.google.com" and url.path == "/o/oauth2/v2/auth" and url.query:
+        if url.netloc == "accounts.google.com" and url.path in {"/o/oauth2/auth", "/o/oauth2/v2/auth"} and url.query:
             return value
     return None
 
