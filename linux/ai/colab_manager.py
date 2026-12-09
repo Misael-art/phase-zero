@@ -1,0 +1,435 @@
+#!/usr/bin/env python3
+"""Operate Google Colab through the official CLI and time-bound paid sessions."""
+from __future__ import annotations
+
+import argparse
+from contextlib import nullcontext
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import selectors
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import urlsplit
+
+PACKAGE = "google-colab-cli==0.8.1"
+COLAB_URL = "https://colab.research.google.com/"
+UV_URL = "https://docs.astral.sh/uv/getting-started/installation/"
+ACCELERATORS = ("CPU", "T4", "L4", "A100", "H100", "G4")
+SCRIPT_SUFFIXES = (".py", ".ipynb", ".sh")
+LEASE_NAME = re.compile(r"pz-[a-z0-9][a-z0-9-]{0,23}-[0-9a-f]{12}")
+USAGE = re.compile(
+    r"Current balance: (-?\d+(?:\.\d+)?) compute units\s+"
+    r"Usage rate: (\d+(?:\.\d+)?)/hr\s+Active assignments: (\d+)"
+)
+SESSION = re.compile(r"^\[(.+?)\] \S+ \| Hardware: (.+?) \| Shape: (.+?) \| Variant: (\w+)"
+                     r"(?: \| Status: (\w+))?$", re.M)
+PROBE = ("%%bash\n"
+         "nvidia-smi --query-gpu=name,memory.total,compute_cap,driver_version --format=csv\n")
+
+
+class ColabError(Exception):
+    def __init__(self, message: str, code: str = "error"):
+        super().__init__(message)
+        self.code = code
+
+
+def cli_env() -> dict[str, str]:
+    return {**os.environ, "COLAB_CLI_ASSIGN_RETRIES": "0", "COLAB_CLI_REQUEST_TIMEOUT": "30",
+            "PYTHONUNBUFFERED": "1", "NO_COLOR": "1", "TERM": "dumb"}
+
+
+def find_tool(name: str) -> str | None:
+    dirs = [os.environ.get("UV_TOOL_BIN_DIR"), os.environ.get("PZ_LOCAL_BIN"),
+            str(Path.home() / ".local/bin")]
+    return shutil.which(name) or next(
+        (path for directory in dirs if directory and (path := shutil.which(name, path=directory))),
+        None,
+    )
+
+
+def oauth_url(output: str) -> str | None:
+    for value in re.findall(r"^\s*(https://accounts\.google\.com/\S+)\s*$", output, re.M):
+        url = urlsplit(value)
+        if url.netloc == "accounts.google.com" and url.path == "/o/oauth2/v2/auth" and url.query:
+            return value
+    return None
+
+
+def parse_usage(output: str) -> dict:
+    match = USAGE.search(output)
+    if not match:
+        raise ColabError("O Colab respondeu sem informar saldo e consumo.")
+    return {"balance": match[1], "rate": match[2], "active": int(match[3])}
+
+
+def invoke(args: list[str], *, timeout: int = 90):
+    try:
+        return subprocess.run(args, stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+                              env=cli_env(), timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        raise ColabError("Tempo de resposta esgotado. Confira as sessões no Colab.", "timeout") from exc
+
+
+def colab(*args: str, timeout: int = 90):
+    executable = find_tool("colab")
+    if not executable:
+        raise ColabError("Instale o Google Colab CLI primeiro.", "missing-cli")
+    return invoke([executable, *args], timeout=timeout)
+
+
+def run_workload(args: list[str], code: str | None, timeout: int) -> tuple[int, str]:
+    executable = find_tool("colab")
+    if not executable:
+        raise ColabError("Instale o Google Colab CLI primeiro.", "missing-cli")
+    # Keep only the latest output in memory, even for verbose training jobs.
+    # Input is prepared on disk so a child blocked on stdin cannot delay the deadline.
+    source = (tempfile.TemporaryFile(mode="w+t", encoding="utf-8", dir=state_dir())
+              if code is not None else nullcontext(subprocess.DEVNULL))
+    deadline = time.monotonic() + timeout
+    tail = bytearray()
+    with source as stream:
+        if code is not None:
+            stream.write(code)
+            stream.seek(0)
+        with subprocess.Popen([executable, *args], stdin=stream, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, env=cli_env()) as process, \
+                selectors.DefaultSelector() as output:
+            assert process.stdout is not None
+            output.register(process.stdout, selectors.EVENT_READ)
+            try:
+                while output.select(max(0, deadline - time.monotonic())):
+                    chunk = os.read(process.stdout.fileno(), 16384)
+                    if not chunk:
+                        exit_code = process.wait(timeout=max(0, deadline - time.monotonic()))
+                        return exit_code, tail.decode(errors="replace")
+                    tail.extend(chunk)
+                    del tail[:-16000]
+                    if time.monotonic() >= deadline:
+                        break
+            except subprocess.TimeoutExpired:
+                pass
+            finally:
+                if process.poll() is None:
+                    process.kill()
+    raise ColabError("Prazo da sessão atingido durante a execução.", "timeout")
+
+
+def check(result, message: str) -> str:
+    # Never surface OAuth URLs, exception bodies or CLI debug output from failed operations.
+    output = result.stdout
+    if oauth_url(output) or "Enter the authorization code:" in output:
+        raise ColabError("Conecte sua conta Google para continuar.", "login")
+    if result.returncode == 0:
+        return output
+    if re.search(r"HTTP (502|503|504)|allocation request .*timed out", output, re.I):
+        raise ColabError("Alocação indisponível. Abra o Colab com a mesma conta, aceite os termos "
+                         "se aparecerem e confira as sessões antes de tentar de novo. "
+                         "A GPU também pode estar sem capacidade.", "allocation-unavailable")
+    if "Backend rejected accelerator" in output or "Allocation refused" in output:
+        raise ColabError("O Colab recusou a alocação. Confira a cota, o acesso à GPU e as sessões ativas.",
+                         "allocation-refused")
+    raise ColabError(message)
+
+
+def state_dir() -> Path:
+    return Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "phasezero/colab"
+
+
+def lease_path(name: str) -> Path:
+    if not LEASE_NAME.fullmatch(name):
+        raise ColabError("Selecione uma sessão criada pelo PhaseZero.")
+    return state_dir() / f"{name}.json"
+
+
+def read_lease(name: str) -> dict | None:
+    try:
+        return json.loads(lease_path(name).read_text())
+    except FileNotFoundError:
+        return None
+
+
+def write_lease(lease: dict) -> None:
+    path = lease_path(lease["name"])
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            json.dump(lease, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def lease_lock(name: str):
+    lease_path(name)
+    folder = state_dir()
+    folder.mkdir(parents=True, mode=0o700, exist_ok=True)
+    # Reuse a bounded set of lock files, even after the session records are gone.
+    stream = (folder / f"lease-{name[-1]}.lock").open("a")
+    try:
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as exc:
+        stream.close()
+        raise ColabError("Outra alteração de sessão está em andamento. Tente novamente.") from exc
+    return stream
+
+
+def timer_ready() -> bool:
+    if not sys.platform.startswith("linux") or not find_tool("systemd-run") or not find_tool("systemctl"):
+        return False
+    return invoke(["systemctl", "--user", "show", "--property=Version", "--value"],
+                  timeout=5).returncode == 0
+
+
+def schedule(name: str, minutes: int) -> None:
+    env_args = [f"--setenv={key}={os.environ[key]}" for key in (
+        "HOME", "PATH", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+        "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "UV_TOOL_BIN_DIR", "PZ_LOCAL_BIN",
+    ) if os.environ.get(key)]
+    result = invoke(["systemd-run", "--user", "--quiet", "--collect", f"--unit={name}",
+                     f"--on-active={minutes}min", "--timer-property=AccuracySec=1s",
+                     *env_args, sys.executable, str(Path(__file__).resolve()), "_reap", name], timeout=10)
+    if result.returncode:
+        raise ColabError("O agendador do usuário não armou o encerramento. Nenhuma VM foi solicitada.")
+
+
+def local_status() -> dict:
+    try:
+        watchdog = timer_ready()
+    except ColabError:
+        watchdog = False
+    return {"installed": bool(find_tool("colab")), "uv": bool(find_tool("uv")),
+            "watchdog": watchdog, "platform": sys.platform}
+
+
+def install() -> dict:
+    if find_tool("colab"):
+        return local_status()
+    uv = find_tool("uv")
+    if not uv:
+        raise ColabError("Instale o uv seguindo o guia oficial e volte para atualizar.")
+    result = invoke([uv, "--no-config", "tool", "install", "--default-index", "https://pypi.org/simple",
+                     PACKAGE], timeout=240)
+    if result.returncode or not find_tool("colab"):
+        raise ColabError("Instalação do Colab CLI falhou. Confira a rede, o Python 3.12+ e o diretório de ferramentas do uv.")
+    return local_status()
+
+
+def session_list() -> dict:
+    leases = [lease for path in sorted(state_dir().glob("pz-*.json"))
+              if LEASE_NAME.fullmatch(path.stem) and (lease := read_lease(path.stem))]
+    try:
+        output = check(colab("sessions"), "Não foi possível consultar as sessões.")
+    except ColabError as exc:
+        return {"leases": leases, "remote": None, "error": str(exc), "code": exc.code}
+    remote = [{"name": row[1], "hardware": row[2], "shape": row[3]} for row in SESSION.finditer(output)]
+    if not remote and "No active sessions found on server." not in output:
+        return {"leases": leases, "remote": None, "error": "Formato da lista do Colab não reconhecido."}
+    return {"leases": leases, "remote": remote}
+
+
+def start(label: str, gpu: str, minutes: int) -> dict:
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,23}", label):
+        raise ColabError("Use até 24 caracteres no nome: letras minúsculas, números ou hífens.")
+    if not 5 <= minutes <= 120:
+        raise ColabError("Escolha entre 5 e 120 minutos.")
+    if not timer_ready():
+        raise ColabError("O encerramento automático requer o systemd da sua sessão Linux.")
+    parse_usage(check(colab("usage"), "Não foi possível conferir a conta e o saldo."))
+    name = f"pz-{label}-{secrets.token_hex(6)}"
+    lease = {"name": name, "gpu": gpu, "deadline": int(time.time()) + 60 * minutes, "state": "pending"}
+    with lease_lock(name):
+        write_lease(lease)
+        try:
+            schedule(name, minutes)
+        except ColabError:
+            lease_path(name).unlink(missing_ok=True)
+            raise
+        try:
+            check(colab("new", "-s", name, *([] if gpu == "CPU" else ["--gpu", gpu])),
+                  "Falha ao solicitar a VM. Confira as sessões no Colab antes de tentar de novo.")
+        except (ColabError, KeyboardInterrupt) as exc:
+            lease["state"] = "uncertain"
+            write_lease(lease)
+            # A lost allocation response can leave an assignment without a local name.
+            try:
+                stop_locked(name, require_confirmation=True)
+            except ColabError:
+                pass
+            raise exc
+        lease["state"] = "ready"
+        write_lease(lease)
+    return lease
+
+
+def stop_locked(name: str, *, require_confirmation: bool = False) -> dict:
+    lease = read_lease(name)
+    if lease is None:
+        return {"name": name, "stopped": True}
+    result = colab("stop", "-s", name, timeout=70)
+    missing = f"Session '{name}' not found." in result.stdout
+    if missing and (require_confirmation or lease["state"] != "ready"):
+        raise ColabError("Sessão sem identificação confirmada. Confira as sessões no Colab "
+                         "antes de descartar este registro.", "verify-remote")
+    if not missing:
+        check(result, "Encerramento pendente. Tente de novo ou encerre em Gerenciar sessões no Colab.")
+    lease_path(name).unlink()
+    return {"name": name, "stopped": True}
+
+
+def stop(name: str) -> dict:
+    with lease_lock(name):
+        return stop_locked(name)
+
+
+def reap(name: str) -> dict:
+    # Retry across temporary network failures and locks held by another command.
+    for attempt in range(6):
+        try:
+            return stop(name)
+        except ColabError as exc:
+            if exc.code == "verify-remote" or attempt == 5:
+                raise
+            time.sleep(20)
+    raise AssertionError("reap retry loop exited without a result")
+
+
+def live_lease(name: str) -> dict:
+    lease = read_lease(name)
+    if not lease or lease["state"] != "ready" or lease["deadline"] <= time.time():
+        raise ColabError("Escolha uma sessão ativa dentro do prazo de encerramento.")
+    return lease
+
+
+def session_status(name: str) -> dict:
+    if not read_lease(name):
+        raise ColabError("Selecione uma sessão criada pelo PhaseZero.")
+    output = check(colab("status", "-s", name), "Sessão indisponível. Atualize a lista no Colab.")
+    row = SESSION.search(output)
+    if row is None or row[1] != name:
+        raise ColabError("Formato do status do Colab não reconhecido.")
+    return {"name": name, "hardware": row[2], "shape": row[3], "status": row[5]}
+
+
+def execute(name: str, file: Path | None, stop_after: bool) -> dict:
+    lease = live_lease(name)
+    args = ["exec", "-s", name, "--timeout", "0"]
+    code = None
+    if file is None:
+        if lease["gpu"] == "CPU":
+            raise ColabError("O diagnóstico NVIDIA requer uma GPU.")
+        code = PROBE
+    else:
+        file = file.resolve(strict=True)
+        if not file.is_file() or file.suffix not in SCRIPT_SUFFIXES:
+            raise ColabError("Selecione um arquivo .py, .ipynb ou .sh.")
+        if file.suffix == ".sh":
+            code = "%%bash\n" + file.read_text(encoding="utf-8")
+        else:
+            args += ["-f", str(file)]
+    output, cleanup_error = "", ""
+    error = None
+    exit_code = 1
+    old_signal = signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        limit = min(7200, max(1, lease["deadline"] - int(time.time())))
+        exit_code, output = run_workload(args, code, limit)
+        if oauth_url(output) or "Enter the authorization code:" in output:
+            output = ""
+            raise ColabError("Conecte sua conta Google novamente.", "login")
+    except KeyboardInterrupt:
+        stop_after = True
+        error = ColabError("Execução interrompida.", "interrupted")
+    except ColabError as exc:
+        error = exc
+    finally:
+        try:
+            if stop_after:
+                stop(name)
+        except (ColabError, OSError) as exc:
+            cleanup_error = str(exc) if isinstance(exc, ColabError) else "Encerramento pendente. Atualize as sessões."
+        finally:
+            signal.signal(signal.SIGTERM, old_signal)
+    payload = {"output": output, "exit": exit_code, "stopped": stop_after and not cleanup_error,
+               "cleanupError": cleanup_error}
+    if error:
+        payload.update(error=str(error), code=error.code)
+    return payload
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    actions = parser.add_subparsers(dest="action")
+    for action in ("status", "install", "login", "usage", "sessions"):
+        actions.add_parser(action)
+    create = actions.add_parser("start", help="Solicita VM com prazo obrigatório de encerramento.")
+    create.add_argument("--name", default="sessao")
+    create.add_argument("--gpu", choices=ACCELERATORS, default="CPU")
+    create.add_argument("--minutes", type=int, default=30)
+    create.add_argument("--allow-usage", action="store_true", help="Autoriza consumo de Compute Units.")
+    for action in ("session", "stop", "probe", "acknowledge", "_reap"):
+        actions.add_parser(action).add_argument("session")
+    run = actions.add_parser("exec", help="Envia um arquivo local ao runtime selecionado.")
+    run.add_argument("session")
+    run.add_argument("--file", type=Path, required=True)
+    run.add_argument("--stop-after", action="store_true")
+    args = parser.parse_args(argv)
+    os.umask(0o077)
+    try:
+        match args.action:
+            case None | "status":
+                payload = local_status()
+            case "install":
+                payload = install()
+            case "login":
+                executable = find_tool("colab")
+                if not executable:
+                    raise ColabError("Instale o Google Colab CLI primeiro.", "missing-cli")
+                os.execve(executable, [executable, "usage"], cli_env())
+            case "usage":
+                payload = parse_usage(check(colab("usage"), "O Colab não informou o saldo."))
+            case "sessions":
+                payload = session_list()
+            case "start":
+                if not args.allow_usage:
+                    raise ColabError("Confirme que a conta pode consumir Compute Units (--allow-usage).")
+                payload = start(args.name, args.gpu, args.minutes)
+            case "session":
+                payload = session_status(args.session)
+            case "stop":
+                payload = stop(args.session)
+            case "probe":
+                payload = execute(args.session, None, False)
+            case "exec":
+                payload = execute(args.session, args.file, args.stop_after)
+            case "acknowledge":
+                with lease_lock(args.session):
+                    lease = read_lease(args.session)
+                    if not lease or lease["state"] == "ready":
+                        raise ColabError("Este registro precisa de encerramento pelo Colab CLI.")
+                    lease_path(args.session).unlink()
+                    payload = {"acknowledged": True}
+            case "_reap":
+                payload = reap(args.session)
+        print(json.dumps(payload, ensure_ascii=False), flush=True)
+        return int(bool(payload.get("exit") or payload.get("cleanupError") or
+                        (payload.get("error") and args.action != "sessions")))
+    except (ColabError, OSError, ValueError) as exc:
+        message = str(exc) if isinstance(exc, ColabError) else "Não foi possível ler ou executar a operação local."
+        print(json.dumps({"error": message, "code": getattr(exc, "code", "error")},
+                         ensure_ascii=False), flush=True)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

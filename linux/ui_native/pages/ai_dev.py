@@ -18,6 +18,9 @@ from .memory import MemoryCard, STATUS_ID as MEMORY_STATUS_ID
 from .economy import EconomyCard, STATUS_ID as ECONOMY_STATUS_ID
 from .ai_overview import AiOverview
 
+if sys.platform == "linux":
+    from ..colab_panel import ColabCard
+
 
 _PRIMARY_IDS = {
     "ai.status",
@@ -179,6 +182,8 @@ class AiDevPage(BasePage):
         layout.addWidget(self._build_hero())
         self.overview = AiOverview(self)
         layout.addWidget(self.overview)
+        if sys.platform == "linux":
+            layout.addWidget(ColabCard(self.root, inner))
         layout.addWidget(self._build_quota_card())
         cards = QGridLayout()
         cards.setContentsMargins(0, 0, 0, 0)

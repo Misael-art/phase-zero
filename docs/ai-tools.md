@@ -69,6 +69,53 @@ Exemplos:
 
 Entrada: `linux/pz ai`.
 
+### Google Colab
+
+Em **IA & Dev → Google Colab → Gerenciar sessões do Colab**, instale o
+Colab CLI com `uv` no seu usuário. A instalação do PhaseZero usa a versão
+oficial 0.8.1 e reaproveita um CLI existente. Em **Conta**, conecte o
+Google, abra a autorização no navegador e cole o código no campo oculto
+do painel. O CLI oficial grava a credencial no chaveiro do sistema. Use
+**Atualizar conta** para consultar saldo em Compute Units, taxa total e
+sessões ativas.
+
+Em **Sessões**, escolha CPU, T4, L4, A100, H100 ou G4 e defina o prazo
+de encerramento. Autorize o uso de Compute Units antes de criar a VM. Em
+**Execução**, use **Verificar hardware NVIDIA** para confirmar modelo,
+VRAM, compute capability e driver alocados. Escolha um arquivo Python,
+notebook ou script Bash para executar. O CLI envia o código ao Colab e
+mantém seu próprio histórico de código e saída. O painel oferece
+encerramento ao concluir, interrupção com encerramento e parada manual.
+Salve fora da VM os resultados de que precisa antes de encerrar.
+
+O prazo usa um timer temporário do systemd de usuário, armado antes da
+alocação e independente da janela. Depois de reiniciar a máquina, perder
+a sessão do systemd ou perder a rede, confira o estado em **Sessões** ou
+no menu **Gerenciar sessões** do site. Uma solicitação sem resposta pode
+ter criado uma VM sem nome local. Confira o site antes de descartar o
+registro ou solicitar outra máquina. Se houver HTTP 503 (ou falha
+equivalente) ao alocar GPU, abra o Colab com a mesma conta e aceite os
+termos se aparecerem. Capacidade também pode causar esse erro.
+
+```bash
+linux/pz ai colab status
+linux/pz ai colab install
+linux/pz ai colab login
+linux/pz ai colab usage
+linux/pz ai colab sessions
+# A próxima linha pode consumir Compute Units.
+sessao=$(linux/pz ai colab start --name gpu-teste --gpu G4 --minutes 15 --allow-usage | jq -er .name)
+linux/pz ai colab session "$sessao"
+linux/pz ai colab probe "$sessao"
+linux/pz ai colab exec "$sessao" --file "./experimento.sh" --stop-after
+linux/pz ai colab stop "$sessao"
+```
+
+A disponibilidade, a taxa de consumo e o hardware efetivo dependem da
+conta e do Colab. [CLI oficial](https://github.com/googlecolab/google-colab-cli) ·
+[FAQ e limites](https://research.google.com/colaboratory/faq.html) ·
+[Recuperação de HTTP 503](https://github.com/googlecolab/google-colab-cli/issues/273).
+
 ```bash
 linux/pz ai status
 linux/pz ai setup opencode

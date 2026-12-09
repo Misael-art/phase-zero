@@ -1,5 +1,27 @@
 # Continuidade PhaseZero em host limpo — 2026-10-24
 
+## Google Colab em IA & Dev — 2026-12-09
+
+Base pública `8b5920a`. A Central de Controle abre **Google Colab →
+Gerenciar sessões do Colab**. `linux/pz ai colab` oferece a mesma
+instalação, consulta de saldo, alocação, diagnóstico, execução e parada.
+O OAuth usa o CLI oficial 0.8.1 e o chaveiro do sistema. Cada sessão
+gerenciada tem confirmação de consumo, prazo de 5 a 120 minutos e
+timer transitório do systemd de usuário. Em alocação incerta, o painel
+mantém um registro local para conferência no Colab.
+
+No Deck/BigLinux, o lote focal passou oito testes com Python 3.14 e Qt
+offscreen. A janela foi inspecionada em viewport 800×600. Um timer
+real do systemd encerrou uma sessão simulada sem janela aberta. O
+wheel oficial 0.8.1 teve SHA-256 conferido. Um teste da página falhou
+por um rótulo OpenCode alterado fora deste lote no checkout
+compartilhado. RTK indisponível.
+
+O Fôlego adiou instalação real por carga concorrente e paginação.
+Aceite pendente no host: instalar o CLI, fazer OAuth no painel com a
+conta Google, conferir saldo, alocar com consentimento explícito,
+executar o diagnóstico NVIDIA e confirmar o encerramento em **Sessões**.
+
 ## Integração manual de entrada — 30/10/2026
 
 Correção posterior após teste do operador sem dock: pedir senha sem teclado

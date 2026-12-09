@@ -1,0 +1,267 @@
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+import pytest
+
+pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux Colab integration")
+
+ROOT = Path(__file__).resolve().parents[1]
+PZ = [str(ROOT / "linux/pz"), "ai", "colab"]
+AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth?state=fixture-only"
+
+CLI = r'''#!/usr/bin/env python3
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+state = Path(os.environ["COLAB_TEST_STATE"])
+program, command, *args = sys.argv
+program = Path(program).name
+with (state / "events").open("a") as stream:
+    stream.write(json.dumps([program, command, *args]) + "\n")
+
+if program != "colab":
+    sys.exit(1 if program == "systemd-run" and os.environ.get("COLAB_TEST_CASE") == "no-timer" else 0)
+
+name = args[args.index("-s") + 1] if "-s" in args else ""
+active = state / "active"
+mode = os.environ.get("COLAB_TEST_CASE")
+if command == "usage":
+    if not (state / "authorized").exists():
+        print("  https://accounts.google.com/o/oauth2/v2/auth?state=fixture-only", flush=True)
+        print("Enter the authorization code: ", end="", flush=True)
+        if sys.stdin.readline().strip() != "one-time-oauth-fixture":
+            sys.exit(1)
+        (state / "authorized").touch()
+    print("\nCurrent balance: 50.00 compute units\nUsage rate: 1.20/hr\nActive assignments: 1")
+elif command == "new":
+    assert os.environ["COLAB_CLI_ASSIGN_RETRIES"] == "0"
+    if mode == "503":
+        print("[colab] Backend returned HTTP 503 while allocating G4.")
+        sys.exit(1)
+    active.write_text(name)
+    print("[colab] Session READY.")
+elif command == "sessions":
+    if active.exists():
+        print(f"[{active.read_text()}] endpoint-private | Hardware: G4 | Shape: Standard | Variant: GPU")
+    else:
+        print("[colab] No active sessions found on server.")
+elif command == "status":
+    assert active.read_text() == name
+    print(f"[{name}] endpoint-private | Hardware: G4 | Shape: Standard | Variant: GPU | Status: IDLE")
+elif command == "exec":
+    assert active.read_text() == name
+    if mode == "long-run":
+        (state / "executing").touch()
+        time.sleep(25)
+    if "-f" in args:
+        print(Path(args[args.index("-f") + 1]).read_text())
+    else:
+        body = sys.stdin.read()
+        assert body.startswith("%%bash\n"), body
+        print("GPU fixture" if "nvidia-smi" in body else "Bash fixture")
+    sys.exit(7 if mode == "script-error" else 0)
+elif command == "stop":
+    if mode == "stop-error":
+        sys.exit(1)
+    if not active.exists() or active.read_text() != name:
+        print(f"[colab] Session '{name}' not found.")
+        sys.exit(1)
+    active.unlink()
+    print("[colab] Session terminated.")
+'''
+
+
+@pytest.fixture
+def provider(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.setenv("COLAB_TEST_STATE", str(tmp_path))
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    fake = tmp_path / "colab"
+    fake.write_text(CLI)
+    fake.chmod(0o700)
+    for binary in ("systemd-run", "systemctl"):
+        (tmp_path / binary).symlink_to(fake)
+    (tmp_path / "authorized").touch()
+    return tmp_path
+
+
+def dispatch(*command, expected=0):
+    result = subprocess.run([*PZ, *command], capture_output=True, text=True, timeout=10)
+    assert result.returncode == expected, result.stdout + result.stderr
+    return json.loads(result.stdout)
+
+
+def events(provider):
+    return [json.loads(line) for line in (provider / "events").read_text().splitlines()]
+
+
+def create(gpu="G4"):
+    return dispatch("start", "--gpu", gpu, "--minutes", "5", "--allow-usage")["name"]
+
+
+def wait_for(predicate, app=None):
+    end = time.monotonic() + 7
+    while not predicate():
+        if time.monotonic() >= end:
+            pytest.fail("Expected state did not arrive")
+        if app:
+            app.processEvents()
+        time.sleep(0.025)
+
+
+def test_consent_and_timer_precede_allocation(provider, monkeypatch):
+    assert dispatch("start", expected=1)["error"]
+    monkeypatch.setenv("COLAB_TEST_CASE", "no-timer")
+    assert "Nenhuma VM" in dispatch("start", "--allow-usage", expected=1)["error"]
+    assert not any(row[:2] == ["colab", "new"] for row in events(provider))
+    assert dispatch("sessions")["leases"] == []
+
+
+def test_installs_official_package_and_reuses_existing_cli(provider):
+    (provider / "colab").rename(provider / "colab-fixture")
+    uv = provider / "uv"
+    uv.write_text(
+        '#!/bin/bash\n'
+        '[[ "$*" == "--no-config tool install --default-index https://pypi.org/simple '
+        'google-colab-cli==0.8.1" ]] || exit 1\n'
+        '[[ ! -e "$COLAB_TEST_STATE/colab" ]] || exit 1\n'
+        'ln -s colab-fixture "$COLAB_TEST_STATE/colab"\n'
+    )
+    uv.chmod(0o700)
+    assert dispatch("install")["installed"]
+    assert dispatch("install")["installed"]
+
+
+def test_session_probe_and_stop_on_script_error(provider, monkeypatch):
+    name = create()
+    timeline = events(provider)
+    assert timeline[-2][0] == "systemd-run"
+    assert "--on-active=5min" in timeline[-2]
+    assert timeline[-1] == ["colab", "new", "-s", name, "--gpu", "G4"]
+    sessions = dispatch("sessions")
+    assert sessions["remote"] == [{"name": name, "hardware": "G4", "shape": "Standard"}]
+    assert sessions["leases"][0]["state"] == "ready"
+    assert dispatch("session", name)["status"] == "IDLE"
+    assert "GPU fixture" in dispatch("probe", name)["output"]
+
+    script = provider / "test workload.sh"
+    script.write_text("printf safe")
+    monkeypatch.setenv("COLAB_TEST_CASE", "script-error")
+    result = dispatch("exec", name, "--file", str(script), "--stop-after", expected=1)
+    assert result["exit"] == 7
+    assert result["stopped"]
+    assert "Bash fixture" in result["output"]
+    assert dispatch("sessions")["remote"] == []
+    assert dispatch("stop", name)["stopped"]
+
+
+def test_ambiguous_allocation_retains_discoverable_recovery(provider, monkeypatch):
+    monkeypatch.setenv("COLAB_TEST_CASE", "503")
+    error = dispatch("start", "--gpu", "G4", "--allow-usage", expected=1)
+    assert error["code"] == "allocation-unavailable"
+    assert "termos" in error["error"] and "capacidade" in error["error"]
+    record, = dispatch("sessions")["leases"]
+    assert record["state"] == "uncertain"
+    assert dispatch("stop", record["name"], expected=1)["code"] == "verify-remote"
+    assert dispatch("acknowledge", record["name"])["acknowledged"]
+
+
+def test_cleanup_failure_keeps_session_recoverable(provider, monkeypatch):
+    name = create()
+    script = provider / "ok.py"
+    script.write_text("print('fixture')")
+    monkeypatch.setenv("COLAB_TEST_CASE", "stop-error")
+    result = dispatch("exec", name, "--file", str(script), "--stop-after", expected=1)
+    assert result["exit"] == 0
+    assert not result["stopped"] and result["cleanupError"]
+    assert dispatch("sessions")["leases"][0]["name"] == name
+    monkeypatch.delenv("COLAB_TEST_CASE")
+    assert dispatch("_reap", name)["stopped"]
+
+
+def test_watchdog_and_interruption_release_owned_sessions(provider, monkeypatch):
+    name = create("CPU")
+    assert not any("--gpu" in row for row in events(provider) if row[:2] == ["colab", "new"])
+    assert dispatch("_reap", name)["stopped"]
+    name = create()
+    script = provider / "long.py"
+    script.write_text("print('fixture')")
+    monkeypatch.setenv("COLAB_TEST_CASE", "long-run")
+    with subprocess.Popen([*PZ, "exec", name, "--file", str(script)], stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True) as process:
+        try:
+            wait_for(lambda: (provider / "executing").exists())
+            process.terminate()
+            output, error = process.communicate(timeout=10)
+            assert json.loads(output)["stopped"], output + error
+            assert json.loads(output)["code"] == "interrupted"
+        finally:
+            if process.poll() is None:
+                process.kill()
+    assert dispatch("sessions")["leases"] == []
+
+
+def test_native_ai_entry_login_and_expiring_session(provider, monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication, QPushButton
+
+    from linux.ui_native.catalog import build_catalog
+    from linux.ui_native.colab_panel import ColabCard
+    from linux.ui_native.command_runner import CommandRunner
+    from linux.ui_native.pages.ai_dev import AiDevPage
+
+    (provider / "authorized").unlink()
+    app = QApplication.instance() or QApplication([])
+    actions = build_catalog(ROOT, "linux")
+    page = AiDevPage(ROOT, CommandRunner(ROOT), [a for a in actions if a.category == "IA & Dev"],
+                     {a.id: a for a in actions})
+    page.resize(800, 600)
+    page.build()
+    page.show()
+    card = page.findChild(ColabCard)
+    assert card is not None
+    card.findChild(QPushButton).click()
+    dialog = card.dialog
+    wait_for(lambda: dialog.installed and not dialog.command, app)
+    assert not dialog.connected
+    dialog.login_button.click()
+    wait_for(dialog.oauth.isVisible, app)
+    assert dialog.authorization_url == AUTH_URL
+    dialog.code.setText("one-time-oauth-fixture")
+    dialog.send.click()
+    wait_for(lambda: dialog.connected and not dialog.command, app)
+    assert "50.00 CU" in dialog.usage.text()
+    assert not dialog.code.text() and not dialog.authorization_url
+    assert "one-time-oauth-fixture" not in (provider / "events").read_text()
+    assert not dialog.start_button.isEnabled()
+    dialog.tabs.setCurrentIndex(1)
+    dialog.gpu.setCurrentText("G4")
+    dialog.consent.setChecked(True)
+    dialog.start_button.click()
+    wait_for(lambda: dialog._name() and not dialog.command, app)
+    assert re.fullmatch(r"pz-sessao-[0-9a-f]{12}", dialog._name())
+    assert "Encerramento automático" in dialog.session_info.text()
+    assert not dialog.consent.isChecked()
+    assert dialog.size().width() <= 800 and dialog.size().height() <= 600
+    dialog.tabs.setCurrentIndex(2)
+    dialog.probe_button.click()
+    wait_for(lambda: not dialog.command, app)
+    assert "GPU fixture" in dialog.result.toPlainText()
+    dialog.close()
+    assert dispatch("_reap", dialog._name())["stopped"]
+    dialog.open()
+    wait_for(lambda: not dialog.command, app)
+    assert not dialog._name()
+    dialog.close()
+    page.close()

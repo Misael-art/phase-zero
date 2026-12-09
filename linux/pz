@@ -155,6 +155,7 @@ Usage:
   pz emulation optimizer apply-all Apply all per-game configs
   pz emulation status         Print emulation status JSON
   pz ai status                 Print Linux AI stack status JSON
+  pz ai colab --help           Google Colab CLI, compute units and timed GPU sessions
   pz ai doctor                 Diagnose Linux AI/MCP config
   pz ai repair                 Repair Linux AI/MCP config safely
   pz ai menu                   Open friendly terminal AI manager
@@ -720,6 +721,10 @@ cmd_ai() {
         codex)
             shift
             bash "$PZ_ROOT/linux/ai/setup-codex.sh" "${@:-status}"
+            ;;
+        colab)
+            shift
+            exec python3 "$PZ_ROOT/linux/ai/colab_manager.py" "$@"
             ;;
         chatgpt-web)
             # Experimental and opt-in (PXA-010): kept out of help and catalog on purpose.
