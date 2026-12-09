@@ -131,8 +131,8 @@ def check(result, message: str) -> str:
     if result.returncode == 0:
         return output
     if re.search(r"HTTP (502|503|504)|allocation request .*timed out", output, re.I):
-        raise ColabError("Alocação indisponível. Abra o Colab com a mesma conta, aceite os termos "
-                         "se aparecerem e confira as sessões antes de tentar de novo. "
+        raise ColabError("Alocação indisponível. Abra um notebook no Colab com a mesma conta. "
+                         "Aceite os termos se aparecerem e confira as sessões antes de tentar de novo. "
                          "A GPU também pode estar sem capacidade.", "allocation-unavailable")
     if "Backend rejected accelerator" in output or "Allocation refused" in output:
         raise ColabError("O Colab recusou a alocação. Confira a cota, o acesso à GPU e as sessões ativas.",

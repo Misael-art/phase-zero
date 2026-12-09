@@ -94,8 +94,10 @@ a sessão do systemd ou perder a rede, confira o estado em **Sessões** ou
 no menu **Gerenciar sessões** do site. Uma solicitação sem resposta pode
 ter criado uma VM sem nome local. Confira o site antes de descartar o
 registro ou solicitar outra máquina. Se houver HTTP 503 (ou falha
-equivalente) ao alocar GPU, abra o Colab com a mesma conta e aceite os
-termos se aparecerem. Capacidade também pode causar esse erro.
+equivalente) ao alocar GPU, abra um notebook no Colab com a mesma conta
+e aceite os termos se aparecerem. Capacidade também pode causar esse erro.
+Se o navegador substituir a GPU escolhida, use `nvidia-smi` para confirmar
+o modelo entregue e encerre o ambiente de execução do teste.
 
 ```bash
 linux/pz ai colab status

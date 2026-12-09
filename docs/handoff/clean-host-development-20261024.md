@@ -10,6 +10,10 @@ gerenciada tem confirmação de consumo, prazo de 5 a 120 minutos e
 timer transitório do systemd de usuário. Em alocação incerta, o painel
 mantém um registro local para conferência no Colab.
 
+PR [#141](https://github.com/Misael-art/phase-zero/pull/141) aberto em
+rascunho. SHA remoto confirmado `e6f0ea07f5079ed805f1ceeec990610df1239dd9`.
+Na primeira leitura, 11 checks aguardavam execução.
+
 No Deck/BigLinux, o lote focal passou oito testes com Python 3.14 e Qt
 offscreen. A janela foi inspecionada em viewport 800×600. Um timer
 real do systemd encerrou uma sessão simulada sem janela aberta. O
@@ -17,10 +21,25 @@ wheel oficial 0.8.1 teve SHA-256 conferido. Um teste da página falhou
 por um rótulo OpenCode alterado fora deste lote no checkout
 compartilhado. RTK indisponível.
 
-O Fôlego adiou instalação real por carga concorrente e paginação.
-Aceite pendente no host: instalar o CLI, fazer OAuth no painel com a
-conta Google, conferir saldo, alocar com consentimento explícito,
-executar o diagnóstico NVIDIA e confirmar o encerramento em **Sessões**.
+Após a liberação de capacidade, o Fôlego admitiu a instalação descartável
+(384 MiB de RAM e 256 MiB de disco estimados). `linux/pz ai colab install`
+retornou `installed: true` e o binário oficial respondeu `Version: 0.8.1`.
+
+No teste autenticado, o Fôlego admitiu a instalação 0.8.1 no usuário do
+Deck, com o binário em `~/.local/bin/colab`. O pacote emitiu o caminho
+OAuth `/o/oauth2/auth`. O SHA `05b87e104d4afa51731c84e757f538969c7ce5c8`
+fez o painel aceitar ambas as rotas oficiais. O navegador abriu o fluxo,
+o código foi confirmado pelo painel e o CLI comprovou saldo positivo.
+Oito testes focais da integração passaram.
+
+Duas tentativas CLI de G4 ficaram indisponíveis. Os termos do Colab
+apareceram ao abrir o notebook oficial de exemplo. Depois de o operador
+aceitar, o CLI voltou a reportar indisponibilidade. No navegador, a
+G4 pôde ser escolhida, mas o Colab avisou que entregou uma T4 por falta
+de disponibilidade. A célula `nvidia-smi` confirmou Tesla T4, 15.360 MiB
+de VRAM e driver 580.82.07. A VM foi desconectada e excluída. **Sessões
+ativas** confirmou **Nenhuma sessão ativa**. O aceite de uma G4 efetiva
+depende de nova disponibilidade no Colab.
 
 ## Integração manual de entrada — 30/10/2026
 
