@@ -20,6 +20,9 @@ from linux.ai.colab_models import ENGINE_BYTES, MODELS
 from .widgets import SectionHeader
 
 
+MODEL_TEST_PROMPT = "Quanto é 2 + 2? Responda com uma frase curta em português."
+
+
 def text_label(text: str) -> QLabel:
     label = QLabel(text)
     label.setTextFormat(Qt.PlainText)
@@ -245,6 +248,9 @@ class ColabDialog(QDialog):
         form.addRow("Perfil de modelo", self.model_choice)
         self.model_details = text_label("")
         form.addRow(self.model_details)
+        self.model_test = button("Testar perfil", lambda: self._run_model(test=True))
+        self.model_test.setToolTip("Cria uma VM, executa um pedido de exemplo e encerra a sessão.")
+        form.addRow(self.model_test)
         layout.addLayout(form)
         self.model_prompt = QPlainTextEdit()
         self.model_prompt.setAccessibleName("Pedido para o modelo no Colab")
@@ -513,6 +519,7 @@ class ColabDialog(QDialog):
         self.model_details.setText(f"Primeiro download na VM · cerca de {size} GB. {source}")
         self.model_run.setEnabled(not busy and self.connected and bool(self.model_prompt.toPlainText().strip())
                                   and (reuse or self.watchdog))
+        self.model_test.setEnabled(not busy and self.connected and self.watchdog)
         self.model_keep.setEnabled(not busy and not reuse)
         self.model_choice.setEnabled(not busy)
         self.model_pick.setEnabled(not busy)
@@ -607,28 +614,34 @@ class ColabDialog(QDialog):
         self.model_attachments.setText("Anexos opcionais em UTF-8.")
         self._sync_controls()
 
-    def _run_model(self) -> None:
-        if not self.model_run.isEnabled():
+    def _run_model(self, *, test: bool = False) -> None:
+        if not (self.model_test if test else self.model_run).isEnabled():
             return
         gpu = self.model_choice.currentData()
         name = self._name()
         lease = self.leases.get(name)
         visible = self.remote is None or any(row["name"] == name for row in self.remote)
-        reuse = lease and lease["gpu"] == gpu and lease["state"] == "ready" and lease["deadline"] > time.time() and visible
-        description = "Usar a VM selecionada" if reuse else f"Criar uma VM {gpu} por até {self.minutes.value()} min"
-        action = (f"{description}. O uso pode consumir Compute Units. "
-                  "O pedido e os anexos escolhidos serão enviados ao Colab.")
-        if QMessageBox.question(self, "Executar modelo no Google Colab", action) != QMessageBox.Yes:
+        reuse = (not test and lease and lease["gpu"] == gpu and lease["state"] == "ready"
+                 and lease["deadline"] > time.time() and visible)
+        create = f"Criar uma VM {gpu} por até {self.minutes.value()} min"
+        description = "Usar a VM selecionada" if reuse else create
+        details = ("A VM vai baixar o modelo, responder a um pedido de exemplo e encerrar."
+                   if test else "O pedido e os anexos escolhidos serão enviados ao Colab.")
+        action = f"{description}. O uso pode consumir Compute Units. {details}"
+        if QMessageBox.question(self, "Executar modelo no Google Colab", action,
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
         args = ["--gpu", gpu, "--allow-usage", "--minutes", str(self.minutes.value())]
         if reuse:
             args += ["--session", name]
-        elif self.model_keep.isChecked():
+        elif not test and self.model_keep.isChecked():
             args += ["--keep"]
-        for filename in self.model_files:
-            args += ["--file", filename]
+        if not test:
+            for filename in self.model_files:
+                args += ["--file", filename]
+        prompt = MODEL_TEST_PROMPT if test else self.model_prompt.toPlainText()
         self.model_answer.clear()
-        self._run("model", *args, input_text=self.model_prompt.toPlainText())
+        self._run("model", *args, input_text=prompt)
 
     def _cancel_model(self) -> None:
         if self.command == "model" and not self.interrupting:

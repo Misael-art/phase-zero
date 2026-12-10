@@ -77,9 +77,14 @@ elif command == "exec":
             compile(body, "<fixture>", "exec")
             job = state / (state / "model-job").read_text()
             request = json.loads(job.read_text())
-            assert request["prompt"] == "Revise este código."
-            assert request["files"] == [{"name": "note.txt", "text": "material do usuário"}]
-            answer = {"answer": "Patch de teste", "gpu": "Tesla T4", "model": "Modelo de teste"}
+            if request["prompt"] == "Quanto é 2 + 2? Responda com uma frase curta em português.":
+                assert request["files"] == []
+                response = "2 + 2 é igual a 4."
+            else:
+                assert request["prompt"] == "Revise este código."
+                assert request["files"] == [{"name": "note.txt", "text": "material do usuário"}]
+                response = "Patch de teste"
+            answer = {"answer": response, "gpu": "Tesla T4", "model": "Modelo de teste"}
             job.write_text(json.dumps(answer))
         else:
             assert body.startswith("%%bash\n"), body
@@ -436,5 +441,24 @@ def test_native_ai_entry_login_and_expiring_session(provider, monkeypatch):
     dialog.open()
     wait_for(lambda: not dialog.command, app)
     assert not dialog._name()
+    dialog.tabs.setCurrentIndex(3)
+    dialog.model_keep.setChecked(True)
+    monkeypatch.setattr(QMessageBox, "question", lambda *args, **kwargs: QMessageBox.No)
+    before = events(provider)
+    dialog.model_test.click()
+    assert events(provider) == before
+    monkeypatch.setattr(QMessageBox, "question", lambda *args, **kwargs: QMessageBox.Yes)
+    for gpu in ("T4", "G4"):
+        dialog.model_choice.setCurrentIndex(dialog.model_choice.findData(gpu))
+        assert dialog.model_test.isEnabled()
+        dialog.model_test.click()
+        wait_for(lambda: not dialog.command, app)
+        assert dialog.model_answer.toPlainText() == "2 + 2 é igual a 4."
+        assert "VM encerrada" in dialog.feedback.text()
+        assert not (provider / "active").exists()
+        request = [row for row in events(provider) if row[:2] == ["colab", "new"]][-1]
+        assert request[-2:] == ["--gpu", gpu]
+    assert dialog.model_prompt.toPlainText() == "Revise este código."
+    assert dialog.model_files == [str(note)] and dialog.model_keep.isChecked()
     dialog.close()
     page.close()

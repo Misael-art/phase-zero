@@ -71,6 +71,11 @@ simulado. Incluem confirmação, anexos, rejeição de GPU substituta, sessão
 ocupada, retorno ao Qt e encerramento por conclusão ou cancelamento.
 A inferência com o motor e pesos reais nas duas GPUs segue pendente.
 
+**Modelos → Testar perfil** automatiza a verificação com uma VM nova
+depois de confirmar o consumo. Usa um pedido fixo, preserva o rascunho
+e encerra a VM do teste. O teste Qt cobre recusa do consumo, seleção de
+T4/G4, resposta e encerramento com CLI simulado.
+
 ## Integração manual de entrada — 30/10/2026
 
 Correção posterior após teste do operador sem dock: pedir senha sem teclado

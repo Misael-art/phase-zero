@@ -117,6 +117,11 @@ a sessão. [Pesos T4](https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct-GGUF
 [Pesos G4](https://huggingface.co/Qwen/Qwen2.5-Coder-32B-Instruct-GGUF) ·
 [Motor CUDA](https://github.com/ggml-org/llama.cpp/releases/tag/b13132).
 
+Para conferir um perfil na sua conta, selecione T4 ou G4 e clique em
+**Testar perfil**. Após confirmar o consumo, o painel cria uma VM do
+perfil, roda um pedido de exemplo, mostra a resposta e encerra a sessão.
+O teste conserva o rascunho e dispensa anexos.
+
 O prazo usa um timer temporário do systemd de usuário, armado antes da
 alocação e independente da janela. Depois de reiniciar a máquina, perder
 a sessão do systemd ou perder a rede, confira o estado em **Sessões** ou
