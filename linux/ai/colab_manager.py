@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 import fcntl
 import json
 import os
@@ -13,6 +13,7 @@ import secrets
 import selectors
 import shutil
 import signal
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -235,6 +236,63 @@ def read_lease(name: str) -> dict | None:
         return None
 
 
+def local_leases() -> list[dict]:
+    return [lease for path in sorted(state_dir().glob("pz-*.json"))
+            if LEASE_NAME.fullmatch(path.stem) and (lease := read_lease(path.stem))]
+
+
+def lease_started_at(lease: dict) -> int:
+    if "startedAt" in lease:
+        return lease["startedAt"]
+    # Older ready records were last written immediately after allocation.
+    return min(int(lease_path(lease["name"]).stat().st_mtime), lease["deadline"])
+
+
+def record_usage(lease: dict, ended_at: int) -> None:
+    with closing(sqlite3.connect(state_dir() / "usage.sqlite3")) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS usage (name TEXT PRIMARY KEY, started INTEGER, ended INTEGER)")
+        db.execute("INSERT OR IGNORE INTO usage VALUES (?, ?, ?)",
+                   (lease["name"], lease_started_at(lease), ended_at))
+
+
+def usage_clock(since: int | None, now: int) -> dict:
+    leases = [lease for lease in local_leases() if lease["state"] == "ready"]
+    history = state_dir() / "usage.sqlite3"
+    total = since_login = 0
+    if history.is_file():
+        with closing(sqlite3.connect(f"{history.resolve().as_uri()}?mode=ro", uri=True, timeout=0.05)) as db:
+            db.execute("BEGIN")  # Read totals and settled leases from the same snapshot.
+            total, since_login = db.execute(
+                "SELECT COALESCE(SUM(MAX(0, ended - started)), 0), "
+                "COALESCE(SUM(MAX(0, ended - MAX(started, ?))), 0) FROM usage", (since or 0,)
+            ).fetchone()
+            leases = [lease for lease in leases if not db.execute(
+                "SELECT 1 FROM usage WHERE name = ?", (lease["name"],)
+            ).fetchone()]
+    running = []
+    for lease in leases:
+        try:
+            started = lease_started_at(lease)
+        except FileNotFoundError:
+            continue  # The watchdog just removed a lease from an older version.
+        end = min(now, lease["deadline"])
+        elapsed = max(0, end - started)
+        total += elapsed
+        since_login += max(0, end - max(started, since or 0))
+        running.append({"gpu": lease["gpu"], "elapsed": elapsed, "expired": now >= lease["deadline"]})
+    return {"total": total, "sinceLogin": since_login if since is not None else None, "running": running}
+
+
+def desktop_login_at() -> int | None:
+    try:
+        result = invoke(["systemctl", "--user", "--timestamp=unix", "show", "graphical-session.target",
+                         "--property=ActiveEnterTimestamp", "--value"], timeout=2)
+    except (ColabError, OSError):
+        return None
+    value = result.stdout.strip()
+    return int(value[1:]) if result.returncode == 0 and re.fullmatch(r"@[1-9][0-9]*", value) else None
+
+
 def write_lease(lease: dict) -> None:
     path = lease_path(lease["name"])
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
@@ -304,8 +362,7 @@ def install() -> dict:
 
 
 def session_list() -> dict:
-    leases = [lease for path in sorted(state_dir().glob("pz-*.json"))
-              if LEASE_NAME.fullmatch(path.stem) and (lease := read_lease(path.stem))]
+    leases = local_leases()
     try:
         output = check(colab("sessions"), "Não foi possível consultar as sessões.")
     except ColabError as exc:
@@ -346,6 +403,7 @@ def start(label: str, gpu: str, minutes: int) -> dict:
                 pass
             raise exc
         lease["state"] = "ready"
+        lease["startedAt"] = int(time.time())
         write_lease(lease)
     return lease
 
@@ -361,6 +419,12 @@ def stop_locked(name: str, *, require_confirmation: bool = False) -> dict:
                          "antes de descartar este registro.", "verify-remote")
     if not missing:
         check(result, "Encerramento pendente. Tente de novo ou encerre em Gerenciar sessões no Colab.")
+    if lease["state"] == "ready":
+        now = int(time.time())
+        try:
+            record_usage(lease, min(now, lease["deadline"]) if missing else now)
+        except sqlite3.Error as exc:
+            raise ColabError("VM encerrada. Atualize para tentar salvar o tempo de uso.") from exc
     lease_path(name).unlink()
     return {"name": name, "stopped": True}
 

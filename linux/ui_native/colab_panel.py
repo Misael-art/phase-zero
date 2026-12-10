@@ -5,22 +5,32 @@ from datetime import datetime
 import json
 from pathlib import Path
 import re
+import sqlite3
 import time
 
 from PySide6.QtCore import QIODevice, QProcess, QSaveFile, QStandardPaths, Qt, QTimer, QUrl
-from PySide6.QtGui import QDesktopServices, QShowEvent
+from PySide6.QtGui import QDesktopServices, QIcon, QShowEvent
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame, QGridLayout,
     QHBoxLayout, QLabel, QLineEdit, QListWidget, QMessageBox, QPlainTextEdit, QPushButton,
-    QScrollArea, QSpinBox, QTabWidget, QVBoxLayout, QWidget,
+    QMenu, QScrollArea, QSpinBox, QStyle, QSystemTrayIcon, QTabWidget, QVBoxLayout, QWidget,
 )
 
-from linux.ai.colab_manager import ACCELERATORS, COLAB_URL, PACKAGE, UV_URL, oauth_url
+from linux.ai.colab_manager import (
+    ACCELERATORS, COLAB_URL, PACKAGE, UV_URL, desktop_login_at, oauth_url, usage_clock,
+)
 from linux.ai.colab_models import ENGINE_BYTES, MODELS
 from .widgets import SectionHeader
 
 
 MODEL_TEST_PROMPT = "Quanto é 2 + 2? Responda com uma frase curta em português."
+TIMED_COMMANDS = {"start", "model", "exec", "probe", "stop"}
+
+
+def elapsed_text(seconds: int) -> str:
+    hours, remainder = divmod(seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
 
 
 def text_label(text: str) -> QLabel:
@@ -66,6 +76,9 @@ class ColabDialog(QDialog):
         self.installed = self.uv = self.watchdog = self.connected = False
         self.leases: dict[str, dict] = {}
         self.remote: list[dict] | None = None
+        self.hidden_for_tray = False
+        self.clock_active = False
+        self.login_at: int | None = None
 
         self.process = QProcess(self)
         self.process.setProcessChannelMode(QProcess.MergedChannels)
@@ -76,6 +89,7 @@ class ColabDialog(QDialog):
         self.auth_timer.timeout.connect(self._cancel_login)
         self.lease_timer = QTimer(self, interval=1000)
         self.lease_timer.timeout.connect(self._sync_controls)
+        self.lease_timer.timeout.connect(self._update_clock)
 
         layout = QVBoxLayout(self)
         self.feedback = text_label("Verificando ferramentas locais…")
@@ -94,6 +108,17 @@ class ColabDialog(QDialog):
         bottom.addStretch()
         bottom.addWidget(button("Fechar", self.reject))
         layout.addLayout(bottom)
+
+        fallback = self.style().standardIcon(QStyle.SP_ComputerIcon)
+        self.tray = QSystemTrayIcon(QIcon.fromTheme("chronometer", fallback), self)
+        self.tray_menu = QMenu(self)
+        self.tray_menu.addAction("Abrir Google Colab", self._open_from_tray)
+        self.tray_menu.addSeparator()
+        self.tray_clock_rows = [self.tray_menu.addAction("") for _ in range(3)]
+        for row in self.tray_clock_rows:
+            row.setEnabled(False)
+        self.tray.setContextMenu(self.tray_menu)
+        self.tray.activated.connect(self._tray_clicked)
         self._sync_controls()
 
     def _account_tab(self) -> None:
@@ -170,6 +195,9 @@ class ColabDialog(QDialog):
         self.session_info = text_label("")
         self.session_info.setAccessibleName("Estado e prazo da sessão selecionada")
         layout.addWidget(self.session_info)
+        self.clock_summary = text_label("")
+        self.clock_summary.setAccessibleName("Tempo de uso das VMs gerenciadas do Colab")
+        layout.addWidget(self.clock_summary)
         self.console_button = button("Abrir console", self._open_console, primary=True)
         self.console_button.setToolTip("Digite Python ou use ! antes de um comando Bash na sessão selecionada.")
         self.status_button = button("Ver status", lambda: self._run("session", self._name()))
@@ -284,14 +312,58 @@ class ColabDialog(QDialog):
 
     def showEvent(self, event: QShowEvent) -> None:
         super().showEvent(event)
+        returning = self.hidden_for_tray
+        self.hidden_for_tray = False
         self.lease_timer.start()
-        self._run("status")
+        if not returning:
+            self.login_at = desktop_login_at()
+            self._run("status")
+        self._update_clock()
 
     def done(self, result: int) -> None:
         if self.command in {"login", "cancel-login"}:
             self._cancel_login()
+        self._update_clock()
+        if self.tray.isVisible() and (self.clock_active or self.command in TIMED_COMMANDS):
+            self.hidden_for_tray = True
+            self.hide()
+            return
         self.lease_timer.stop()
+        self.tray.hide()
         super().done(result)
+
+    def _open_from_tray(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def _tray_clicked(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason == QSystemTrayIcon.Trigger:
+            self._open_from_tray()
+
+    def _update_clock(self) -> None:
+        try:
+            clock = usage_clock(self.login_at, int(time.time()))
+        except (OSError, ValueError, sqlite3.Error):
+            return  # Keep the last sample while a local state change is in progress.
+        self.clock_active = bool(clock["running"])
+        live = " · ".join(
+            f"{vm['gpu']} {elapsed_text(vm['elapsed'])}" + (" (encerramento a confirmar)" if vm["expired"] else "")
+            for vm in clock["running"]
+        )
+        since = clock["sinceLogin"]
+        working = self.command in TIMED_COMMANDS
+        if not live:
+            live = "Preparando sessão" if working else "Nenhuma VM em execução"
+        lines = (f"Em curso · {live}",
+                 f"Desde o login do desktop · {elapsed_text(since) if since is not None else 'indisponível'}",
+                 f"Total registrado · {elapsed_text(clock['total'])}")
+        self.clock_summary.setText("\n".join(lines))
+        self.tray.setToolTip("Google Colab\n" + "\n".join(lines))
+        for action, label in zip(self.tray_clock_rows, lines):
+            action.setText(label)
+        self.tray.setVisible(QSystemTrayIcon.isSystemTrayAvailable()
+                             and (self.clock_active or working or self.hidden_for_tray))
 
     def _name(self) -> str:
         return self.sessions.currentData() or ""

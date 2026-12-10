@@ -343,6 +343,55 @@ def test_watchdog_and_interruption_release_owned_sessions(provider, monkeypatch)
     assert dispatch("sessions")["leases"] == []
 
 
+def test_usage_clock_counts_across_desktop_login_and_watchdog(provider):
+    from linux.ai import colab_manager
+
+    name = create("T4")
+    lease = colab_manager.read_lease(name)
+    now = int(time.time())
+    lease["startedAt"] = now - 120
+    colab_manager.write_lease(lease)
+    since = now - 40
+    assert colab_manager.usage_clock(since, now) == {
+        "total": 120, "sinceLogin": 40,
+        "running": [{"gpu": "T4", "elapsed": 120, "expired": False}],
+    }
+    assert dispatch("_reap", name)["stopped"]
+    report = colab_manager.usage_clock(since, now + 30)
+    assert not report["running"] and 120 <= report["total"] <= int(time.time()) - lease["startedAt"]
+    assert report["sinceLogin"] == report["total"] - 80
+    assert dispatch("_reap", name)["stopped"]
+    assert colab_manager.usage_clock(since, now + 60) == report
+    assert colab_manager.usage_clock(now + 60, now + 60)["sinceLogin"] == 0
+    assert colab_manager.usage_clock(None, now + 60)["sinceLogin"] is None
+
+
+def test_tray_keeps_panel_open_until_work_finishes(provider, monkeypatch):
+    from PySide6.QtWidgets import QApplication, QSystemTrayIcon
+    from linux.ui_native.colab_panel import ColabDialog
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", lambda: True)
+    app = QApplication.instance() or QApplication([])
+    dialog = ColabDialog(ROOT, start_in_sessions=True)
+    dialog.show()
+    wait_for(lambda: not dialog.command, app)
+    name = create("T4")
+    wait_for(dialog.tray.isVisible, app)
+    assert "Em curso · T4" in dialog.tray.toolTip()
+    assert "Desde o login do desktop" in dialog.tray.toolTip()
+    assert "Total registrado" in dialog.tray.toolTip()
+    dialog.close()
+    assert not dialog.isVisible() and dialog.hidden_for_tray
+    assert dialog.lease_timer.isActive() and dialog.tray.isVisible()
+    assert dispatch("_reap", name)["stopped"]
+    wait_for(lambda: "Nenhuma VM em execução" in dialog.tray.toolTip(), app)
+    dialog._open_from_tray()
+    assert dialog.isVisible() and not dialog.tray.isVisible()
+    dialog.close()
+    assert not dialog.lease_timer.isActive()
+
+
 def test_model_cancellation_closes_reused_vm(provider, monkeypatch):
     name = create("T4")
     monkeypatch.setenv("COLAB_TEST_CASE", "long-run")

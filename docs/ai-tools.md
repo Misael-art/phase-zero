@@ -91,6 +91,13 @@ a VM.
 Para sessões abertas pelo site, abra **Gerenciar sessões no Colab** e
 use **Ambiente de execução → Gerenciar sessões** no notebook.
 
+Durante uma execução, o cronômetro **Google Colab** aparece na bandeja
+do KDE. Passe o mouse ou abra o menu do ícone para ver o tempo em cada
+VM, o acumulado desde o início da sessão gráfica e o total registrado.
+Feche o painel para acompanhar pela bandeja e clique no ícone para
+voltar. O total local soma o tempo das VMs gerenciadas pelo PhaseZero
+desde a instalação do cronômetro. O saldo oficial fica na aba **Conta**.
+
 Em **Execução**, use **Verificar hardware NVIDIA** para confirmar modelo,
 VRAM, compute capability e driver alocados. Escolha um arquivo Python,
 notebook ou script Bash para executar. O CLI envia o código ao Colab e

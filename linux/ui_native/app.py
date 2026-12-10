@@ -91,6 +91,8 @@ def main() -> int:
         from linux.ui_native.colab_panel import ColabDialog
 
         window = ColabDialog(ROOT, start_in_sessions=True)
+        app.setQuitOnLastWindowClosed(False)
+        window.finished.connect(app.quit)
     elif args.boot_selector:
         if current_platform() != "linux":
             parser_message = "Seletor de boot disponível somente no Linux."

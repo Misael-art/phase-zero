@@ -76,6 +76,15 @@ depois de confirmar o consumo. Usa um pedido fixo, preserva o rascunho
 e encerra a VM do teste. O teste Qt cobre recusa do consumo, seleção de
 T4/G4, resposta e encerramento com CLI simulado.
 
+O cronômetro do Colab usa os registros locais das VMs prontas. A parada
+confirmada grava o intervalo em `phasezero/colab/usage.sqlite3` no XDG de
+estado, inclusive quando o timer fecha a VM. O acumulado do login usa a
+ativação de `graphical-session.target`. O cronômetro aparece na bandeja
+durante o trabalho e permite reabrir o painel fechado. Somente sessões do
+PhaseZero entram no total local. No Deck/BigLinux, 15 testes passaram com
+Qt offscreen e CLI simulado. O KDE Wayland registrou o ícone da sessão
+simulada e confirmou fechar para a bandeja e reabrir a janela pelo ícone.
+
 ## Integração manual de entrada — 30/10/2026
 
 Correção posterior após teste do operador sem dock: pedir senha sem teclado
