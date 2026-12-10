@@ -49,6 +49,14 @@ e abre **Sessões** em uma janela própria do PhaseZero. No Deck,
 Google Colab no KDE. Criar ou abrir o atalho preserva a confirmação de
 consumo na hora de solicitar uma VM.
 
+O painel oferece **Sessões → Abrir console** para a VM selecionada. O
+comando `linux/pz ai colab console NOME` chama o REPL oficial no
+terminal. No teste do Deck, `colab url --open` abriu um notebook
+desconectado com opção de criar outro ambiente. O console da sessão CPU
+existente executou uma expressão Python. `/quit` fechou o console, e a
+lista do CLI confirmou a mesma VM disponível. Sessões iniciadas no site
+podem ser encontradas em **Ambiente de execução → Gerenciar sessões**.
+
 ## Integração manual de entrada — 30/10/2026
 
 Correção posterior após teste do operador sem dock: pedir senha sem teclado

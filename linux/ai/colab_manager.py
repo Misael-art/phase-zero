@@ -38,7 +38,7 @@ USAGE = re.compile(
     r"Usage rate: (\d+(?:\.\d+)?)/hr\s+Active assignments: (\d+)"
 )
 SESSION = re.compile(r"^\[(.+?)\] \S+ \| Hardware: (.+?) \| Shape: (.+?) \| Variant: (\w+)"
-                     r"(?: \| Status: (\w+))?$", re.M)
+                     r"(?: \| Status: (\w+)(?: \([^\n]*\))?)?$", re.M)
 PROBE = ("%%bash\n"
          "nvidia-smi --query-gpu=name,memory.total,compute_cap,driver_version --format=csv\n")
 
@@ -398,6 +398,17 @@ def session_status(name: str) -> dict:
     return {"name": name, "hardware": row[2], "shape": row[3], "status": row[5]}
 
 
+def session_console(name: str) -> None:
+    live_lease(name)
+    executable = find_tool("colab")
+    if not executable:
+        raise ColabError("Instale o Google Colab CLI primeiro.", "missing-cli")
+    if not sys.stdin.isatty():
+        raise ColabError("Abra o console em um terminal interativo.")
+    print("Console do Colab. Digite Python ou use ! antes de um comando Bash.", flush=True)
+    os.execv(executable, [executable, "repl", "-s", name])
+
+
 def execute(name: str, file: Path | None, stop_after: bool) -> dict:
     lease = live_lease(name)
     args = ["exec", "-s", name, "--timeout", "0"]
@@ -459,6 +470,7 @@ def main(argv: list[str] | None = None) -> int:
     create.add_argument("--gpu", choices=ACCELERATORS, default="CPU")
     create.add_argument("--minutes", type=int, default=30)
     create.add_argument("--allow-usage", action="store_true", help="Autoriza consumo de Compute Units.")
+    actions.add_parser("console", help="Abre o console Python da sessão existente.").add_argument("session")
     for action in ("session", "stop", "probe", "acknowledge", "_reap"):
         actions.add_parser(action).add_argument("session")
     run = actions.add_parser("exec", help="Envia um arquivo local ao runtime selecionado.")
@@ -496,6 +508,8 @@ def main(argv: list[str] | None = None) -> int:
                 payload = start(args.name, args.gpu, args.minutes)
             case "session":
                 payload = session_status(args.session)
+            case "console":
+                session_console(args.session)
             case "stop":
                 payload = stop(args.session)
             case "probe":

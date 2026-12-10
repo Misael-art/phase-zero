@@ -57,7 +57,12 @@ elif command == "sessions":
         print("[colab] No active sessions found on server.")
 elif command == "status":
     assert active.read_text() == name
-    print(f"[{name}] endpoint-private | Hardware: G4 | Shape: Standard | Variant: GPU | Status: IDLE")
+    status = "BUSY (repl)" if mode == "busy" else "IDLE"
+    print(f"[{name}] endpoint-private | Hardware: G4 | Shape: Standard | Variant: GPU | Status: {status}")
+elif command == "repl":
+    assert active.read_text() == name
+    assert sys.stdin.isatty()
+    print("Console fixture")
 elif command == "exec":
     assert active.read_text() == name
     if mode == "long-run":
@@ -202,6 +207,22 @@ def test_session_probe_and_stop_on_script_error(provider, monkeypatch):
     assert dispatch("stop", name)["stopped"]
 
 
+def test_console_uses_selected_session_in_a_terminal(provider, monkeypatch):
+    name = create("CPU")
+    assert "interativo" in dispatch("console", name, expected=1)["error"]
+    master, slave = os.openpty()
+    try:
+        result = subprocess.run([*PZ, "console", name], stdin=slave, capture_output=True, text=True, timeout=10)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "Console fixture" in result.stdout
+    finally:
+        os.close(slave)
+        os.close(master)
+    assert [row for row in events(provider) if row[:2] == ["colab", "repl"]] == [["colab", "repl", "-s", name]]
+    monkeypatch.setenv("COLAB_TEST_CASE", "busy")
+    assert dispatch("session", name)["status"] == "BUSY"
+
+
 def test_ambiguous_allocation_retains_discoverable_recovery(provider, monkeypatch):
     monkeypatch.setenv("COLAB_TEST_CASE", "503")
     error = dispatch("start", "--gpu", "G4", "--allow-usage", expected=1)
@@ -249,6 +270,7 @@ def test_watchdog_and_interruption_release_owned_sessions(provider, monkeypatch)
 
 
 def test_native_ai_entry_login_and_expiring_session(provider, monkeypatch):
+    from PySide6.QtCore import QProcess
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     from PySide6.QtWidgets import QApplication, QPushButton
 
@@ -285,6 +307,7 @@ def test_native_ai_entry_login_and_expiring_session(provider, monkeypatch):
     assert shortcut.is_file() and os.access(shortcut, os.X_OK)
     assert not dialog.start_button.isEnabled()
     dialog.tabs.setCurrentIndex(1)
+    assert not dialog.console_button.isEnabled()
     dialog.gpu.setCurrentText("G4")
     dialog.consent.setChecked(True)
     dialog.start_button.click()
@@ -293,6 +316,15 @@ def test_native_ai_entry_login_and_expiring_session(provider, monkeypatch):
     assert "Encerramento automático" in dialog.session_info.text()
     assert not dialog.consent.isChecked()
     assert dialog.size().width() <= 800 and dialog.size().height() <= 600
+    launches = []
+
+    def start_terminal(executable, args):
+        launches.append((executable, args))
+        return True, 1
+
+    monkeypatch.setattr(QProcess, "startDetached", start_terminal)
+    dialog.console_button.click()
+    assert launches[0][1][-5:] == [*PZ, "console", dialog._name()]
     dialog.tabs.setCurrentIndex(2)
     dialog.probe_button.click()
     wait_for(lambda: not dialog.command, app)

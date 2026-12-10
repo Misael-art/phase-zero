@@ -82,8 +82,16 @@ sessões ativas. Quando a conta for confirmada, o PhaseZero cria
 abrir direto em **Sessões**, com a conta do Colab CLI.
 
 Em **Sessões**, escolha CPU, T4, L4, A100, H100 ou G4 e defina o prazo
-de encerramento. Autorize o uso de Compute Units antes de criar a VM. Em
-**Execução**, use **Verificar hardware NVIDIA** para confirmar modelo,
+de encerramento. Autorize o uso de Compute Units antes de criar a VM.
+Selecione a sessão e clique em **Ver status** para consultar hardware e
+atividade ou **Abrir console** para interagir com a VM. Digite Python
+diretamente e use `!` para comandos Bash, como `!ls -lah /content`.
+Digite `/quit` para sair do console. Use **Encerrar sessão** para liberar
+a VM.
+Para sessões abertas pelo site, abra **Gerenciar sessões no Colab** e
+use **Ambiente de execução → Gerenciar sessões** no notebook.
+
+Em **Execução**, use **Verificar hardware NVIDIA** para confirmar modelo,
 VRAM, compute capability e driver alocados. Escolha um arquivo Python,
 notebook ou script Bash para executar. O CLI envia o código ao Colab e
 mantém seu próprio histórico de código e saída. O painel oferece

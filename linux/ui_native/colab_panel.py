@@ -163,6 +163,17 @@ class ColabDialog(QDialog):
         self.session_info = text_label("")
         self.session_info.setAccessibleName("Estado e prazo da sessão selecionada")
         layout.addWidget(self.session_info)
+        self.console_button = button("Abrir console", self._open_console, primary=True)
+        self.console_button.setToolTip("Digite Python ou use ! antes de um comando Bash na sessão selecionada.")
+        self.status_button = button("Ver status", lambda: self._run("session", self._name()))
+        self.stop_button = button("Encerrar sessão", self._stop)
+        self.acknowledge = button("Conferi no Colab", self._acknowledge)
+        actions = QGridLayout()
+        actions.addWidget(self.console_button, 0, 0)
+        actions.addWidget(self.stop_button, 0, 1)
+        actions.addWidget(self.status_button, 1, 0)
+        actions.addWidget(self.acknowledge, 1, 1)
+        layout.addLayout(actions)
         self.remote_info = text_label("Sessões da conta ainda não consultadas.")
         self.remote_info.setAccessibleName("Resumo de sessões da conta Google")
         layout.addWidget(self.remote_info)
@@ -171,13 +182,11 @@ class ColabDialog(QDialog):
         self.remote_list.setMaximumHeight(85)
         self.remote_list.hide()
         layout.addWidget(self.remote_list)
-        self.status_button = button("Ver status", lambda: self._run("session", self._name()))
-        self.stop_button = button("Encerrar sessão", self._stop)
-        self.acknowledge = button("Conferi no Colab", self._acknowledge)
-        actions = QHBoxLayout()
-        for control in (self.status_button, self.stop_button, self.acknowledge):
-            actions.addWidget(control)
-        layout.addLayout(actions)
+        self.web_sessions = button("Gerenciar sessões no Colab", lambda: QDesktopServices.openUrl(
+            QUrl(COLAB_URL + "notebooks/intro.ipynb")))
+        self.web_sessions.setToolTip("No notebook, abra Ambiente de execução → Gerenciar sessões.")
+        self.web_sessions.hide()
+        layout.addWidget(self.web_sessions, alignment=Qt.AlignLeft)
         layout.addStretch()
         self._add_tab(page, "Sessões")
 
@@ -363,7 +372,7 @@ class ColabDialog(QDialog):
             if command in {"start", "stop"}:
                 self._run("sessions")
         elif command in {"start", "stop", "acknowledge"}:
-            self.feedback.setText({"start": "VM criada. Você pode verificar o hardware na aba Execução.",
+            self.feedback.setText({"start": "VM criada. Abra o console para digitar comandos ou envie um arquivo pela aba Execução.",
                                    "stop": "Sessão encerrada.", "acknowledge": "Registro local descartado."}[command])
             self._update_sessions({"leases": self.leases.values(), "remote": self.remote},
                                   select=data.get("name") if command == "start" else None,
@@ -390,13 +399,15 @@ class ColabDialog(QDialog):
         self.sessions.blockSignals(False)
         self.remote_list.clear()
         self.remote_list.setVisible(bool(self.remote))
+        self.web_sessions.hide()
         if self.remote is not None:
             outside = sum(row["name"] not in self.leases for row in self.remote)
             total = len(self.remote)
             summary = {0: "Nenhuma sessão ativa na conta.", 1: "1 sessão ativa na conta."}.get(
                 total, f"{total} sessões ativas na conta.")
             if outside:
-                summary += " Gerencie as sessões sem controle local no site do Colab."
+                summary += " Para sessões sem controle local, use Ambiente de execução → Gerenciar sessões no Colab."
+                self.web_sessions.show()
             self.remote_info.setText(summary)
             for row in self.remote:
                 name = row["name"] if row["name"] != "?" else "Sessão sem nome local"
@@ -421,6 +432,7 @@ class ColabDialog(QDialog):
         self.refresh_button.setEnabled(not busy)
         self.list_button.setEnabled(self.installed and not busy)
         self.start_button.setEnabled(not busy and self.watchdog and self.connected and self.consent.isChecked())
+        self.console_button.setEnabled(not busy and live)
         self.status_button.setEnabled(not busy and ready)
         self.stop_button.setEnabled(not busy and bool(lease))
         self.acknowledge.setVisible(bool(lease and lease["state"] != "ready"))
@@ -460,6 +472,22 @@ class ColabDialog(QDialog):
                                 f"Instalar {PACKAGE} do PyPI no seu usuário, com uv?"
                                 ) == QMessageBox.Yes:
             self._run("install")
+
+    def _open_console(self) -> None:
+        if not self.console_button.isEnabled():
+            return
+        name = self._name()
+        command = [self.entrypoint, "ai", "colab", "console", name]
+        title = f"Google Colab · {name}"
+        terminals = (("konsole", ["--separate", "--hold", "-p", f"tabtitle={title}", "-e"]),
+                     ("gnome-terminal", ["--title", title, "--"]),
+                     ("xterm", ["-hold", "-T", title, "-e"]))
+        for program, arguments in terminals:
+            started, _pid = QProcess.startDetached(program, [*arguments, *command])
+            if started:
+                self.feedback.setText("Console aberto. Use Python ou prefixe um comando Bash com !.")
+                return
+        self.feedback.setText("Terminal gráfico indisponível. Use o comando pz ai colab console com o nome da sessão.")
 
     def _stop(self) -> None:
         name = self._name()
