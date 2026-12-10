@@ -41,6 +41,14 @@ de VRAM e driver 580.82.07. A VM foi desconectada e excluída. **Sessões
 ativas** confirmou **Nenhuma sessão ativa**. O aceite de uma G4 efetiva
 depende de nova disponibilidade no Colab.
 
+O painel e o login por terminal passaram a criar **Google Colab.desktop**
+após verificar a conta. A entrada usa o diretório XDG da Área de trabalho
+e abre **Sessões** em uma janela própria do PhaseZero. No Deck,
+`linux/pz ai colab shortcut` criou a entrada para a conta já conectada.
+`desktop-file-validate` aprovou o arquivo e `kioclient exec` abriu a janela
+Google Colab no KDE. Criar ou abrir o atalho preserva a confirmação de
+consumo na hora de solicitar uma VM.
+
 ## Integração manual de entrada — 30/10/2026
 
 Correção posterior após teste do operador sem dock: pedir senha sem teclado

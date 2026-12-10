@@ -13,17 +13,25 @@ import secrets
 import selectors
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 from urllib.parse import urlsplit
 
+ROOT = Path(__file__).resolve().parents[2]
+if __package__ in {None, ""}:
+    sys.path.insert(0, str(ROOT))
+
+from linux.lib.desktop_entries import desktop_directory, desktop_exec_path
+
 PACKAGE = "google-colab-cli==0.8.1"
 COLAB_URL = "https://colab.research.google.com/"
 UV_URL = "https://docs.astral.sh/uv/getting-started/installation/"
 ACCELERATORS = ("CPU", "T4", "L4", "A100", "H100", "G4")
 SCRIPT_SUFFIXES = (".py", ".ipynb", ".sh")
+SHORTCUT_NAME = "Google Colab.desktop"
 LEASE_NAME = re.compile(r"pz-[a-z0-9][a-z0-9-]{0,23}-[0-9a-f]{12}")
 USAGE = re.compile(
     r"Current balance: (-?\d+(?:\.\d+)?) compute units\s+"
@@ -68,6 +76,63 @@ def parse_usage(output: str) -> dict:
     if not match:
         raise ColabError("O Colab respondeu sem informar saldo e consumo.")
     return {"balance": match[1], "rate": match[2], "active": int(match[3])}
+
+
+def existing_shortcut(path: Path, content: str) -> bool:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise ColabError("O item existente na Área de trabalho foi preservado.") from exc
+    expected = content.encode("utf-8")
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or os.read(fd, len(expected) + 1) != expected):
+            raise ColabError("Já existe um item diferente chamado Google Colab na Área de trabalho.")
+        if stat.S_IMODE(info.st_mode) != 0o755:
+            os.fchmod(fd, 0o755)
+    finally:
+        os.close(fd)
+    return True
+
+
+def install_desktop_shortcut() -> Path:
+    home = Path.home()
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
+    desktop = desktop_directory(home, config)
+    if not desktop.is_absolute() or desktop.resolve() == home.resolve() or not desktop.is_dir():
+        raise ColabError("A pasta Área de trabalho não está disponível para criar o atalho.")
+    # A managed user install keeps this symlink stable across releases.
+    current = ROOT.parent.parent / "current"
+    root = current if ROOT.parent.name == "releases" and current.resolve() == ROOT else ROOT
+    entrypoint = root / "linux/pz"
+    if not entrypoint.is_file() or any(ord(char) < 32 for char in str(entrypoint)):
+        raise ColabError("O caminho do PhaseZero não pode ser usado no atalho.")
+    target = desktop / SHORTCUT_NAME
+    content = ("[Desktop Entry]\nType=Application\nName=Google Colab\n"
+               "Comment=Gerenciar sessões Google Colab no PhaseZero\n"
+               f'Exec=bash "{desktop_exec_path(entrypoint)}" ui native --colab\n'
+               "Icon=applications-science\nTerminal=false\nX-PhaseZero-Managed=google-colab\n")
+    if existing_shortcut(target, content):
+        return target
+    fd, name = tempfile.mkstemp(prefix=".phasezero-colab-", dir=desktop)
+    staged = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(content)
+            stream.flush()
+            os.fchmod(fd, 0o755)
+            os.fsync(fd)
+        try:
+            os.link(staged, target)
+        except FileExistsError:
+            if not existing_shortcut(target, content):
+                raise ColabError("O atalho mudou durante a criação. Atualize a conta para tentar novamente.")
+    finally:
+        staged.unlink(missing_ok=True)
+    return target
 
 
 def invoke(args: list[str], *, timeout: int = 90):
@@ -138,6 +203,18 @@ def check(result, message: str) -> str:
         raise ColabError("O Colab recusou a alocação. Confira a cota, o acesso à GPU e as sessões ativas.",
                          "allocation-refused")
     raise ColabError(message)
+
+
+def account_usage(*, create_shortcut: bool = False) -> dict:
+    payload = parse_usage(check(colab("usage"), "Não foi possível conferir a conta e o saldo."))
+    if create_shortcut:
+        try:
+            payload["shortcut"] = str(install_desktop_shortcut())
+        except (ColabError, OSError) as exc:
+            payload["shortcutError"] = str(exc) if isinstance(exc, ColabError) else (
+                "Não foi possível gravar o atalho do Google Colab na Área de trabalho."
+            )
+    return payload
 
 
 def state_dir() -> Path:
@@ -245,7 +322,7 @@ def start(label: str, gpu: str, minutes: int) -> dict:
         raise ColabError("Escolha entre 5 e 120 minutos.")
     if not timer_ready():
         raise ColabError("O encerramento automático requer o systemd da sua sessão Linux.")
-    parse_usage(check(colab("usage"), "Não foi possível conferir a conta e o saldo."))
+    account_usage()
     name = f"pz-{label}-{secrets.token_hex(6)}"
     lease = {"name": name, "gpu": gpu, "deadline": int(time.time()) + 60 * minutes, "state": "pending"}
     with lease_lock(name):
@@ -370,8 +447,13 @@ def execute(name: str, file: Path | None, stop_after: bool) -> dict:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action")
-    for action in ("status", "install", "login", "usage", "sessions"):
+    for action in ("status", "install", "sessions"):
         actions.add_parser(action)
+    login = actions.add_parser("login")
+    login.add_argument("--interactive-only", action="store_true", help=argparse.SUPPRESS)
+    usage = actions.add_parser("usage")
+    usage.add_argument("--create-shortcut", action="store_true", help=argparse.SUPPRESS)
+    actions.add_parser("shortcut", help="Cria o atalho após verificar a conta Google já conectada.")
     create = actions.add_parser("start", help="Solicita VM com prazo obrigatório de encerramento.")
     create.add_argument("--name", default="sessao")
     create.add_argument("--gpu", choices=ACCELERATORS, default="CPU")
@@ -395,9 +477,17 @@ def main(argv: list[str] | None = None) -> int:
                 executable = find_tool("colab")
                 if not executable:
                     raise ColabError("Instale o Google Colab CLI primeiro.", "missing-cli")
-                os.execve(executable, [executable, "usage"], cli_env())
+                if args.interactive_only:
+                    os.execve(executable, [executable, "usage"], cli_env())
+                code = subprocess.call([executable, "usage"], env=cli_env())
+                if code:
+                    return code
+                payload = account_usage(create_shortcut=True)
             case "usage":
-                payload = parse_usage(check(colab("usage"), "O Colab não informou o saldo."))
+                payload = account_usage(create_shortcut=args.create_shortcut)
+            case "shortcut":
+                account_usage()
+                payload = {"shortcut": str(install_desktop_shortcut())}
             case "sessions":
                 payload = session_list()
             case "start":

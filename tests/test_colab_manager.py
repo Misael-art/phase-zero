@@ -84,6 +84,7 @@ elif command == "stop":
 @pytest.fixture
 def provider(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     monkeypatch.setenv("COLAB_TEST_STATE", str(tmp_path))
     monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
@@ -92,6 +93,9 @@ def provider(tmp_path, monkeypatch):
     fake.chmod(0o700)
     for binary in ("systemd-run", "systemctl"):
         (tmp_path / binary).symlink_to(fake)
+    (tmp_path / "Área de trabalho").mkdir()
+    (tmp_path / "config").mkdir()
+    (tmp_path / "config/user-dirs.dirs").write_text('XDG_DESKTOP_DIR="$HOME/Área de trabalho"\n')
     (tmp_path / "authorized").touch()
     return tmp_path
 
@@ -128,6 +132,28 @@ def test_oauth_accepts_official_paths_only():
     assert oauth_url(v2_url) == v2_url
     assert oauth_url(AUTH_URL.replace("accounts.google.com", "accounts.google.com.invalid")) is None
     assert oauth_url(AUTH_URL.replace("/oauth2/auth", "/unexpected")) is None
+
+
+def test_shortcut_requires_verified_account_and_preserves_an_existing_file(provider):
+    shortcut = provider / "Área de trabalho/Google Colab.desktop"
+    (provider / "authorized").unlink()
+    assert dispatch("shortcut", expected=1)["code"] == "login"
+    assert not shortcut.exists()
+    login = subprocess.run([*PZ, "login"], input="one-time-oauth-fixture\n", text=True,
+                           capture_output=True, timeout=10)
+    assert login.returncode == 0, login.stderr
+    assert shortcut.is_file()
+    assert dispatch("shortcut")["shortcut"] == str(shortcut)
+    original = shortcut.stat()
+    assert os.access(shortcut, os.X_OK)
+    assert f'Exec=bash "{ROOT}/linux/pz" ui native --colab' in shortcut.read_text()
+    assert dispatch("usage", "--create-shortcut")["shortcut"] == str(shortcut)
+    assert shortcut.stat().st_ino == original.st_ino
+    shortcut.write_text("Atalho do usuário")
+    result = dispatch("usage", "--create-shortcut")
+    assert result["balance"] == "50.00"
+    assert "shortcutError" in result
+    assert shortcut.read_text() == "Atalho do usuário"
 
 
 def test_consent_and_timer_precede_allocation(provider, monkeypatch):
@@ -245,6 +271,8 @@ def test_native_ai_entry_login_and_expiring_session(provider, monkeypatch):
     dialog = card.dialog
     wait_for(lambda: dialog.installed and not dialog.command, app)
     assert not dialog.connected
+    shortcut = provider / "Área de trabalho/Google Colab.desktop"
+    assert not shortcut.exists()
     dialog.login_button.click()
     wait_for(dialog.oauth.isVisible, app)
     assert dialog.authorization_url == AUTH_URL
@@ -254,6 +282,7 @@ def test_native_ai_entry_login_and_expiring_session(provider, monkeypatch):
     assert "50.00 CU" in dialog.usage.text()
     assert not dialog.code.text() and not dialog.authorization_url
     assert "one-time-oauth-fixture" not in (provider / "events").read_text()
+    assert shortcut.is_file() and os.access(shortcut, os.X_OK)
     assert not dialog.start_button.isEnabled()
     dialog.tabs.setCurrentIndex(1)
     dialog.gpu.setCurrentText("G4")

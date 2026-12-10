@@ -77,7 +77,9 @@ oficial 0.8.1 e reaproveita um CLI existente. Em **Conta**, conecte o
 Google, abra a autorização no navegador e cole o código no campo oculto
 do painel. O CLI oficial grava a credencial no chaveiro do sistema. Use
 **Atualizar conta** para consultar saldo em Compute Units, taxa total e
-sessões ativas.
+sessões ativas. Quando a conta for confirmada, o PhaseZero cria
+**Google Colab.desktop** na sua Área de trabalho. Clique no atalho para
+abrir direto em **Sessões**, com a conta do Colab CLI.
 
 Em **Sessões**, escolha CPU, T4, L4, A100, H100 ou G4 e defina o prazo
 de encerramento. Autorize o uso de Compute Units antes de criar a VM. Em
@@ -103,6 +105,7 @@ o modelo entregue e encerre o ambiente de execução do teste.
 linux/pz ai colab status
 linux/pz ai colab install
 linux/pz ai colab login
+linux/pz ai colab shortcut      # recria o atalho para uma conta já conectada
 linux/pz ai colab usage
 linux/pz ai colab sessions
 # A próxima linha pode consumir Compute Units.

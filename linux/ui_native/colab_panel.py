@@ -47,7 +47,7 @@ class ColabCard(QFrame):
 
 
 class ColabDialog(QDialog):
-    def __init__(self, root: Path, parent: QWidget):
+    def __init__(self, root: Path, parent: QWidget | None = None, *, start_in_sessions: bool = False):
         super().__init__(parent)
         self.setObjectName("colabDialog")
         self.setWindowTitle("Google Colab")
@@ -80,6 +80,8 @@ class ColabDialog(QDialog):
         self._account_tab()
         self._sessions_tab()
         self._execution_tab()
+        if start_in_sessions:
+            self.tabs.setCurrentIndex(1)
         bottom = QHBoxLayout()
         bottom.addWidget(button("Abrir Google Colab", lambda: QDesktopServices.openUrl(QUrl(COLAB_URL))))
         bottom.addStretch()
@@ -242,6 +244,7 @@ class ColabDialog(QDialog):
             self.feedback.setText("Trabalhando no Colab…")
         if command == "login":
             self.auth_timer.start()
+            args = ("--interactive-only",)
         self._sync_controls()
         self.process.start(self.entrypoint, ["ai", "colab", command, *args])
         if command != "login":
@@ -302,7 +305,7 @@ class ColabDialog(QDialog):
                 self.feedback.setText("O Colab não confirmou o login da conta Google.")
             else:
                 self.feedback.setText("Autorização recebida. Verificando acesso e saldo…")
-                self._run("usage")
+                self._run("usage", "--create-shortcut")
             self._sync_controls()
             return
         try:
@@ -322,12 +325,19 @@ class ColabDialog(QDialog):
             self.watchdog = data["watchdog"]
             self.feedback.setText("Colab CLI disponível." if self.installed else "Prepare o Colab CLI na aba Conta.")
             if self.installed:
-                self._run("usage")
+                self._run("usage", "--create-shortcut")
+            else:
+                self.tabs.setCurrentIndex(0)
         elif command == "usage":
             self.connected = not error
             self.usage.setText(error or f"Saldo {data.get('balance')} CU · "
                                f"Consumo da conta {data.get('rate')} CU/h · {data.get('active')} sessões")
-            self.feedback.setText(error or "Saldo e consumo consultados no Google Colab.")
+            if data.get("code") == "login":
+                self.tabs.setCurrentIndex(0)
+            self.feedback.setText(error or data.get("shortcutError") or (
+                "Atalho Google Colab disponível na Área de trabalho." if data.get("shortcut") else
+                "Saldo e consumo consultados no Google Colab."
+            ))
             self._run("sessions")
         elif command == "sessions":
             if "leases" in data:
