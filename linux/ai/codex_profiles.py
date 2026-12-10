@@ -31,6 +31,7 @@ except ImportError:  # Importable by the shared Windows account page; execution 
 if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from linux.lib.desktop_entries import desktop_directory, desktop_exec_path as _desktop_exec_path
 from linux.lib.pz_hostbackup import backup_file, ledger_record
 
 COLORS = {"azul": "#2563eb", "verde": "#15803d", "roxo": "#7e22ce", "laranja": "#c2410c"}
@@ -89,11 +90,6 @@ def _write(path: Path, text: str, mode: int = 0o600) -> None:
         os.replace(temporary, path)
     finally:
         Path(temporary).unlink(missing_ok=True)
-
-
-def _desktop_exec_path(path: Path) -> str:
-    # Desktop Entry Exec has its own quoting, distinct from shell quoting.
-    return str(path).replace("\\", "\\\\\\\\").replace('"', '\\\\"').replace("`", "\\\\`").replace("$", "\\\\$").replace("%", "%%")
 
 
 class CodexProfiles:
@@ -774,12 +770,7 @@ class CodexProfiles:
                       reversible=True)
 
     def desktop_dir(self) -> Path:
-        try:
-            text = (self.config / "user-dirs.dirs").read_text(encoding="utf-8")
-        except FileNotFoundError:
-            text = ""
-        match = re.search(r'(?m)^XDG_DESKTOP_DIR="([^"]+)"', text)
-        return Path(match.group(1).replace("$HOME", str(self.home))) if match else self.home / "Desktop"
+        return desktop_directory(self.home, self.config)
 
     def shortcuts(self, profile_id: str, *, existing_only: bool = False) -> dict:
         row = self.require_active(profile_id)

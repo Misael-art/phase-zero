@@ -1,5 +1,90 @@
 # Continuidade PhaseZero em host limpo — 2026-10-24
 
+## Google Colab em IA & Dev — 2026-12-09
+
+Base pública `8b5920a`. A Central de Controle abre **Google Colab →
+Gerenciar sessões do Colab**. `linux/pz ai colab` oferece a mesma
+instalação, consulta de saldo, alocação, diagnóstico, execução e parada.
+O OAuth usa o CLI oficial 0.8.1 e o chaveiro do sistema. Cada sessão
+gerenciada tem confirmação de consumo, prazo de 5 a 120 minutos e
+timer transitório do systemd de usuário. Em alocação incerta, o painel
+mantém um registro local para conferência no Colab.
+
+PR [#141](https://github.com/Misael-art/phase-zero/pull/141) aberto em
+rascunho. SHA remoto confirmado `e6f0ea07f5079ed805f1ceeec990610df1239dd9`.
+Na primeira leitura, 11 checks aguardavam execução.
+
+No Deck/BigLinux, o lote focal passou oito testes com Python 3.14 e Qt
+offscreen. A janela foi inspecionada em viewport 800×600. Um timer
+real do systemd encerrou uma sessão simulada sem janela aberta. O
+wheel oficial 0.8.1 teve SHA-256 conferido. Um teste da página falhou
+por um rótulo OpenCode alterado fora deste lote no checkout
+compartilhado. RTK indisponível.
+
+Após a liberação de capacidade, o Fôlego admitiu a instalação descartável
+(384 MiB de RAM e 256 MiB de disco estimados). `linux/pz ai colab install`
+retornou `installed: true` e o binário oficial respondeu `Version: 0.8.1`.
+
+No teste autenticado, o Fôlego admitiu a instalação 0.8.1 no usuário do
+Deck, com o binário em `~/.local/bin/colab`. O pacote emitiu o caminho
+OAuth `/o/oauth2/auth`. O SHA `05b87e104d4afa51731c84e757f538969c7ce5c8`
+fez o painel aceitar ambas as rotas oficiais. O navegador abriu o fluxo,
+o código foi confirmado pelo painel e o CLI comprovou saldo positivo.
+Oito testes focais da integração passaram.
+
+Duas tentativas CLI de G4 ficaram indisponíveis. Os termos do Colab
+apareceram ao abrir o notebook oficial de exemplo. Depois de o operador
+aceitar, o CLI voltou a reportar indisponibilidade. No navegador, a
+G4 pôde ser escolhida, mas o Colab avisou que entregou uma T4 por falta
+de disponibilidade. A célula `nvidia-smi` confirmou Tesla T4, 15.360 MiB
+de VRAM e driver 580.82.07. A VM foi desconectada e excluída. **Sessões
+ativas** confirmou **Nenhuma sessão ativa**. O aceite de uma G4 efetiva
+depende de nova disponibilidade no Colab.
+
+O painel e o login por terminal passaram a criar **Google Colab.desktop**
+após verificar a conta. A entrada usa o diretório XDG da Área de trabalho
+e abre **Sessões** em uma janela própria do PhaseZero. No Deck,
+`linux/pz ai colab shortcut` criou a entrada para a conta já conectada.
+`desktop-file-validate` aprovou o arquivo e `kioclient exec` abriu a janela
+Google Colab no KDE. Criar ou abrir o atalho preserva a confirmação de
+consumo na hora de solicitar uma VM.
+
+O painel oferece **Sessões → Abrir console** para a VM selecionada. O
+comando `linux/pz ai colab console NOME` chama o REPL oficial no
+terminal. No teste do Deck, `colab url --open` abriu um notebook
+desconectado com opção de criar outro ambiente. O console da sessão CPU
+existente executou uma expressão Python. `/quit` fechou o console, e a
+lista do CLI confirmou a mesma VM disponível. Sessões iniciadas no site
+podem ser encontradas em **Ambiente de execução → Gerenciar sessões**.
+
+A aba **Modelos** do PR #141, sobre a base `131f20e5`, oferece
+Qwen2.5-Coder 7B `Q4_K_M` para T4 e 32B `Q5_K_M` para G4. O fluxo
+verifica a GPU real com `nvidia-smi` antes
+de baixar pesos e motor CUDA com SHA-256 fixos. Pedido e anexos entram
+por `colab upload`; a resposta volta com `colab download`. Cada nova VM
+encerra por padrão e mantém o timer existente. Há opção de reuso até o
+prazo da sessão. O fluxo de inferência usa a VM do Colab e oferece
+salvamento local da resposta pelo usuário.
+
+No Deck/BigLinux, os 13 testes focais passaram com Qt offscreen e CLI
+simulado. Incluem confirmação, anexos, rejeição de GPU substituta, sessão
+ocupada, retorno ao Qt e encerramento por conclusão ou cancelamento.
+A inferência com o motor e pesos reais nas duas GPUs segue pendente.
+
+**Modelos → Testar perfil** automatiza a verificação com uma VM nova
+depois de confirmar o consumo. Usa um pedido fixo, preserva o rascunho
+e encerra a VM do teste. O teste Qt cobre recusa do consumo, seleção de
+T4/G4, resposta e encerramento com CLI simulado.
+
+O cronômetro do Colab usa os registros locais das VMs prontas. A parada
+confirmada grava o intervalo em `phasezero/colab/usage.sqlite3` no XDG de
+estado, inclusive quando o timer fecha a VM. O acumulado do login usa a
+ativação de `graphical-session.target`. O cronômetro aparece na bandeja
+durante o trabalho e permite reabrir o painel fechado. Somente sessões do
+PhaseZero entram no total local. No Deck/BigLinux, 15 testes passaram com
+Qt offscreen e CLI simulado. O KDE Wayland registrou o ícone da sessão
+simulada e confirmou fechar para a bandeja e reabrir a janela pelo ícone.
+
 ## Integração manual de entrada — 30/10/2026
 
 Correção posterior após teste do operador sem dock: pedir senha sem teclado

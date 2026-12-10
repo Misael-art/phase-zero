@@ -60,13 +60,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--smoke-test", action="store_true")
     parser.add_argument("--screenshot", default="")
     parser.add_argument("--light", action="store_true")
-    parser.add_argument("--boot-selector", action="store_true")
+    standalone = parser.add_mutually_exclusive_group()
+    standalone.add_argument("--boot-selector", action="store_true")
+    standalone.add_argument("--colab", action="store_true", help="Abre o painel do Google Colab.")
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
-    if not args.smoke_test:
+    if not args.smoke_test and not args.colab:
         from linux.repairs.manager import install_shortcuts
         try:
             install_shortcuts()
@@ -82,7 +84,16 @@ def main() -> int:
     # LUX-021: preferência salva (padrão: seguir o desktop); --light força.
     theme = "light" if args.light else resolve_theme(UiPreferences().theme)
     apply_theme(app, theme)
-    if args.boot_selector:
+    if args.colab:
+        if current_platform() != "linux":
+            print("Painel do Google Colab disponível somente no Linux.", file=sys.stderr)
+            return 2
+        from linux.ui_native.colab_panel import ColabDialog
+
+        window = ColabDialog(ROOT, start_in_sessions=True)
+        app.setQuitOnLastWindowClosed(False)
+        window.finished.connect(app.quit)
+    elif args.boot_selector:
         if current_platform() != "linux":
             parser_message = "Seletor de boot disponível somente no Linux."
             print(parser_message, file=sys.stderr)
