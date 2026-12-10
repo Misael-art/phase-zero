@@ -57,6 +57,20 @@ existente executou uma expressão Python. `/quit` fechou o console, e a
 lista do CLI confirmou a mesma VM disponível. Sessões iniciadas no site
 podem ser encontradas em **Ambiente de execução → Gerenciar sessões**.
 
+A aba **Modelos** do PR #141, sobre a base `131f20e5`, oferece
+Qwen2.5-Coder 7B `Q4_K_M` para T4 e 32B `Q5_K_M` para G4. O fluxo
+verifica a GPU real com `nvidia-smi` antes
+de baixar pesos e motor CUDA com SHA-256 fixos. Pedido e anexos entram
+por `colab upload`; a resposta volta com `colab download`. Cada nova VM
+encerra por padrão e mantém o timer existente. Há opção de reuso até o
+prazo da sessão. O fluxo de inferência usa a VM do Colab e oferece
+salvamento local da resposta pelo usuário.
+
+No Deck/BigLinux, os 13 testes focais passaram com Qt offscreen e CLI
+simulado. Incluem confirmação, anexos, rejeição de GPU substituta, sessão
+ocupada, retorno ao Qt e encerramento por conclusão ou cancelamento.
+A inferência com o motor e pesos reais nas duas GPUs segue pendente.
+
 ## Integração manual de entrada — 30/10/2026
 
 Correção posterior após teste do operador sem dock: pedir senha sem teclado

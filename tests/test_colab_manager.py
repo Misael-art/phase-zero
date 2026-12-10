@@ -20,6 +20,7 @@ CLI = r'''#!/usr/bin/env python3
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import time
 
@@ -72,9 +73,27 @@ elif command == "exec":
         print(Path(args[args.index("-f") + 1]).read_text())
     else:
         body = sys.stdin.read()
-        assert body.startswith("%%bash\n"), body
-        print("GPU fixture" if "nvidia-smi" in body else "Bash fixture")
+        if "remote_model_task(" in body:
+            compile(body, "<fixture>", "exec")
+            job = state / (state / "model-job").read_text()
+            request = json.loads(job.read_text())
+            assert request["prompt"] == "Revise este código."
+            assert request["files"] == [{"name": "note.txt", "text": "material do usuário"}]
+            answer = {"answer": "Patch de teste", "gpu": "Tesla T4", "model": "Modelo de teste"}
+            job.write_text(json.dumps(answer))
+        else:
+            assert body.startswith("%%bash\n"), body
+            print("GPU fixture" if "nvidia-smi" in body else "Bash fixture")
     sys.exit(7 if mode == "script-error" else 0)
+elif command == "upload":
+    leaf = args[-1]
+    assert "/" not in leaf and active.read_text() == name
+    shutil.copyfile(args[-2], state / leaf)
+    (state / "model-job").write_text(leaf)
+elif command == "download":
+    shutil.copyfile(state / args[-2], args[-1])
+elif command == "rm":
+    (state / args[-1]).unlink(missing_ok=True)
 elif command == "stop":
     if mode == "stop-error":
         sys.exit(1)
@@ -82,6 +101,8 @@ elif command == "stop":
         print(f"[colab] Session '{name}' not found.")
         sys.exit(1)
     active.unlink()
+    for job in state.glob("pz-model-*.json"):
+        job.unlink()
     print("[colab] Session terminated.")
 '''
 
@@ -234,6 +255,54 @@ def test_ambiguous_allocation_retains_discoverable_recovery(provider, monkeypatc
     assert dispatch("acknowledge", record["name"])["acknowledged"]
 
 
+def test_model_uses_a_confirmed_session_and_checks_gpu(provider, monkeypatch):
+    from linux.ai import colab_models
+
+    attachment = provider / "note.txt"
+    attachment.write_text("material do usuário")
+    args = ["model", "--gpu", "T4", "--file", str(attachment)]
+
+    def run(*options, code=0):
+        result = subprocess.run([*PZ, *args, *options], input="Revise este código.",
+                                capture_output=True, text=True, timeout=15)
+        assert result.returncode == code, result.stdout + result.stderr
+        return json.loads(result.stdout)
+
+    assert "Compute Units" in run(code=1)["error"]
+    result = run("--allow-usage")
+    assert result["answer"] == "Patch de teste" and result["stopped"]
+    assert not (provider / "active").exists()
+    assert not any(provider.glob("pz-model-*.json"))
+    name = create("T4")
+    monkeypatch.setenv("COLAB_TEST_CASE", "busy")
+    assert "ocupada" in run("--session", name, "--allow-usage", code=1)["error"]
+    monkeypatch.delenv("COLAB_TEST_CASE")
+    result = run("--session", name, "--allow-usage")
+    assert result["answer"] == "Patch de teste" and not result.get("stopped")
+    assert (provider / "active").read_text() == name
+    assert not any(provider.glob("pz-model-*.json"))
+    assert "material do usuário" not in (provider / "events").read_text()
+    monkeypatch.setattr(colab_models.subprocess, "run",
+                        lambda *args, **kwargs: subprocess.CompletedProcess([], 0, "0, Tesla T4, 15360\n"))
+    assert colab_models.verify_gpu("T4") == ("0", "Tesla T4")
+    with pytest.raises(colab_models.ModelError, match="difere do perfil G4"):
+        colab_models.verify_gpu("G4")
+
+
+def test_remote_model_replaces_request_with_response(tmp_path, monkeypatch):
+    from linux.ai import colab_models
+
+    leaf = "pz-model-fixture.json"
+    request_file = tmp_path / leaf
+    request_file.write_text(json.dumps({"prompt": "Resuma.", "files": []}))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(colab_models, "model_response", lambda preset, request, deadline: {
+        "answer": f"{preset}: {request['prompt']}", "gpu": "GPU de teste", "model": "Modelo de teste",
+    })
+    colab_models.remote_model_task("G4", leaf, time.time() + 60)
+    assert json.loads(request_file.read_text())["answer"] == "G4: Resuma."
+
+
 def test_cleanup_failure_keeps_session_recoverable(provider, monkeypatch):
     name = create()
     script = provider / "ok.py"
@@ -269,10 +338,32 @@ def test_watchdog_and_interruption_release_owned_sessions(provider, monkeypatch)
     assert dispatch("sessions")["leases"] == []
 
 
+def test_model_cancellation_closes_reused_vm(provider, monkeypatch):
+    name = create("T4")
+    monkeypatch.setenv("COLAB_TEST_CASE", "long-run")
+    command = [*PZ, "model", "--gpu", "T4", "--session", name, "--allow-usage"]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True) as process:
+        try:
+            process.stdin.write("Revise este código.")
+            process.stdin.close()
+            process.stdin = None
+            wait_for(lambda: (provider / "executing").exists())
+            process.terminate()
+            output, error = process.communicate(timeout=10)
+            result = json.loads(output)
+            assert result["code"] == "interrupted" and result["stopped"], output + error
+        finally:
+            if process.poll() is None:
+                process.kill()
+    assert not (provider / "active").exists()
+    assert not any(provider.glob("pz-model-*.json"))
+
+
 def test_native_ai_entry_login_and_expiring_session(provider, monkeypatch):
     from PySide6.QtCore import QProcess
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
-    from PySide6.QtWidgets import QApplication, QPushButton
+    from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton
 
     from linux.ui_native.catalog import build_catalog
     from linux.ui_native.colab_panel import ColabCard
@@ -329,6 +420,17 @@ def test_native_ai_entry_login_and_expiring_session(provider, monkeypatch):
     dialog.probe_button.click()
     wait_for(lambda: not dialog.command, app)
     assert "GPU fixture" in dialog.result.toPlainText()
+    note = provider / "note.txt"
+    note.write_text("material do usuário")
+    dialog.tabs.setCurrentIndex(3)
+    dialog.model_choice.setCurrentIndex(dialog.model_choice.findData("G4"))
+    dialog.model_files = [str(note)]
+    dialog.model_prompt.setPlainText("Revise este código.")
+    monkeypatch.setattr(QMessageBox, "question", lambda *args, **kwargs: QMessageBox.Yes)
+    dialog.model_run.click()
+    wait_for(lambda: not dialog.command, app)
+    assert dialog.model_answer.toPlainText() == "Patch de teste"
+    assert (provider / "active").read_text() == dialog._name()
     dialog.close()
     assert dispatch("_reap", dialog._name())["stopped"]
     dialog.open()

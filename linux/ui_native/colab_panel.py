@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import time
 
-from PySide6.QtCore import QProcess, QStandardPaths, Qt, QTimer, QUrl
+from PySide6.QtCore import QIODevice, QProcess, QSaveFile, QStandardPaths, Qt, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices, QShowEvent
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout, QFrame, QGridLayout,
@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from linux.ai.colab_manager import ACCELERATORS, COLAB_URL, PACKAGE, UV_URL, oauth_url
+from linux.ai.colab_models import ENGINE_BYTES, MODELS
 from .widgets import SectionHeader
 
 
@@ -57,6 +58,8 @@ class ColabDialog(QDialog):
         self.output = bytearray()
         self.authorization_url = ""
         self.interrupting = False
+        self.model_files: list[str] = []
+        self.model_session_to_select = ""
         self.installed = self.uv = self.watchdog = self.connected = False
         self.leases: dict[str, dict] = {}
         self.remote: list[dict] | None = None
@@ -80,6 +83,7 @@ class ColabDialog(QDialog):
         self._account_tab()
         self._sessions_tab()
         self._execution_tab()
+        self._models_tab()
         if start_in_sessions:
             self.tabs.setCurrentIndex(1)
         bottom = QHBoxLayout()
@@ -230,6 +234,48 @@ class ColabDialog(QDialog):
         scroll.setWidget(page)
         self.tabs.addTab(scroll, title)
 
+    def _models_tab(self) -> None:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        form = QFormLayout()
+        self.model_choice = QComboBox()
+        for gpu, details in MODELS.items():
+            self.model_choice.addItem(f"{gpu} · {details['label']}", gpu)
+        self.model_choice.currentIndexChanged.connect(self._sync_controls)
+        form.addRow("Perfil de modelo", self.model_choice)
+        self.model_details = text_label("")
+        form.addRow(self.model_details)
+        layout.addLayout(form)
+        self.model_prompt = QPlainTextEdit()
+        self.model_prompt.setAccessibleName("Pedido para o modelo no Colab")
+        self.model_prompt.setPlaceholderText("Exemplo: revise os arquivos e proponha um patch com testes.")
+        self.model_prompt.setMaximumHeight(120)
+        self.model_prompt.textChanged.connect(self._sync_controls)
+        layout.addWidget(self.model_prompt)
+        files = QHBoxLayout()
+        self.model_pick = button("Escolher arquivos", self._pick_model_files)
+        self.model_clear = button("Remover anexos", self._clear_model_files)
+        files.addWidget(self.model_pick)
+        files.addWidget(self.model_clear)
+        layout.addLayout(files)
+        self.model_attachments = text_label("Anexos opcionais em UTF-8.")
+        layout.addWidget(self.model_attachments)
+        self.model_keep = QCheckBox("Manter a nova VM ativa após receber a resposta")
+        layout.addWidget(self.model_keep)
+        row = QHBoxLayout()
+        self.model_run = button("Executar modelo", self._run_model, primary=True)
+        self.model_cancel = button("Cancelar e encerrar VM", self._cancel_model)
+        self.model_save = button("Salvar resposta", self._save_model_answer)
+        for control in (self.model_run, self.model_cancel, self.model_save):
+            row.addWidget(control)
+        layout.addLayout(row)
+        self.model_answer = QPlainTextEdit()
+        self.model_answer.setReadOnly(True)
+        self.model_answer.setAccessibleName("Resposta do modelo no Colab")
+        self.model_answer.setPlaceholderText("A resposta do modelo aparece aqui.")
+        layout.addWidget(self.model_answer, 1)
+        self._add_tab(page, "Modelos")
+
     def showEvent(self, event: QShowEvent) -> None:
         super().showEvent(event)
         self.lease_timer.start()
@@ -244,18 +290,22 @@ class ColabDialog(QDialog):
     def _name(self) -> str:
         return self.sessions.currentData() or ""
 
-    def _run(self, command: str, *args: str) -> None:
+    def _run(self, command: str, *args: str, input_text: str | None = None) -> None:
         if self.command:
             return
         self.command = command
         self.output.clear()
-        if command not in {"sessions", "usage"}:
+        if command == "model":
+            self.feedback.setText("Preparando o modelo na VM e executando o pedido. O primeiro download pode levar alguns minutos.")
+        elif command not in {"sessions", "usage"}:
             self.feedback.setText("Trabalhando no Colab…")
         if command == "login":
             self.auth_timer.start()
             args = ("--interactive-only",)
         self._sync_controls()
         self.process.start(self.entrypoint, ["ai", "colab", command, *args])
+        if input_text is not None:
+            self.process.write(input_text.encode("utf-8"))
         if command != "login":
             self.process.closeWriteChannel()
 
@@ -350,9 +400,25 @@ class ColabDialog(QDialog):
             self._run("sessions")
         elif command == "sessions":
             if "leases" in data:
-                self._update_sessions(data)
+                self._update_sessions(data, select=self.model_session_to_select or None)
+            self.model_session_to_select = ""
             if error:
                 self.remote_info.setText(error)
+        elif command == "model":
+            answer = data.get("answer", "")
+            self.model_answer.setPlainText(answer)
+            message = error or f"Resposta recebida · {data.get('model')} · {data.get('gpu')}."
+            if data.get("stopped"):
+                message += " VM encerrada."
+            else:
+                self.model_session_to_select = data.get("name", "")
+            if data.get("cleanupError"):
+                message += f" {data['cleanupError']}"
+            self.feedback.setText(message)
+            if data.get("code") == "login":
+                self.connected = False
+                self.tabs.setCurrentIndex(0)
+            self._run("sessions")
         elif command in {"exec", "probe"}:
             self.result.setPlainText(data.get("output", ""))
             self.feedback.setText(" ".join(filter(None, (error, data.get("cleanupError")))) or (
@@ -439,6 +505,21 @@ class ColabDialog(QDialog):
         self.acknowledge.setEnabled(not busy)
         self.exec_button.setEnabled(not busy and live and bool(self.file.text().strip()))
         self.probe_button.setEnabled(not busy and live and lease["gpu"] != "CPU")
+        model_gpu = self.model_choice.currentData()
+        model = MODELS[model_gpu]
+        reuse = live and lease["gpu"] == model_gpu
+        size = f'{(model["bytes"] + ENGINE_BYTES) / 10**9:.1f}'.replace(".", ",")
+        source = "Usará a sessão selecionada." if reuse else f"Nova VM · prazo de {self.minutes.value()} min."
+        self.model_details.setText(f"Primeiro download na VM · cerca de {size} GB. {source}")
+        self.model_run.setEnabled(not busy and self.connected and bool(self.model_prompt.toPlainText().strip())
+                                  and (reuse or self.watchdog))
+        self.model_keep.setEnabled(not busy and not reuse)
+        self.model_choice.setEnabled(not busy)
+        self.model_pick.setEnabled(not busy)
+        self.model_clear.setEnabled(not busy and bool(self.model_files))
+        self.model_save.setEnabled(not busy and bool(self.model_answer.toPlainText()))
+        self.model_cancel.setVisible(self.command == "model")
+        self.model_cancel.setEnabled(not self.interrupting)
         self.abort.setVisible(self.command in {"exec", "probe"})
         self.abort.setEnabled(not self.interrupting)
         self.target.setText(f"Sessão selecionada  {self._name()}" if lease else "Escolha uma sessão na aba Sessões.")
@@ -512,6 +593,60 @@ class ColabDialog(QDialog):
         args = ["--stop-after"] if self.stop_after.isChecked() else []
         self.result.clear()
         self._run("exec", self._name(), "--file", str(Path(self.file.text().strip()).absolute()), *args)
+
+    def _pick_model_files(self) -> None:
+        initial = QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation)
+        files, _ = QFileDialog.getOpenFileNames(self, "Escolher arquivos de texto para o modelo", initial)
+        if files:
+            self.model_files = files
+            self.model_attachments.setText(", ".join(Path(file).name for file in files))
+            self._sync_controls()
+
+    def _clear_model_files(self) -> None:
+        self.model_files.clear()
+        self.model_attachments.setText("Anexos opcionais em UTF-8.")
+        self._sync_controls()
+
+    def _run_model(self) -> None:
+        if not self.model_run.isEnabled():
+            return
+        gpu = self.model_choice.currentData()
+        name = self._name()
+        lease = self.leases.get(name)
+        visible = self.remote is None or any(row["name"] == name for row in self.remote)
+        reuse = lease and lease["gpu"] == gpu and lease["state"] == "ready" and lease["deadline"] > time.time() and visible
+        description = "Usar a VM selecionada" if reuse else f"Criar uma VM {gpu} por até {self.minutes.value()} min"
+        action = (f"{description}. O uso pode consumir Compute Units. "
+                  "O pedido e os anexos escolhidos serão enviados ao Colab.")
+        if QMessageBox.question(self, "Executar modelo no Google Colab", action) != QMessageBox.Yes:
+            return
+        args = ["--gpu", gpu, "--allow-usage", "--minutes", str(self.minutes.value())]
+        if reuse:
+            args += ["--session", name]
+        elif self.model_keep.isChecked():
+            args += ["--keep"]
+        for filename in self.model_files:
+            args += ["--file", filename]
+        self.model_answer.clear()
+        self._run("model", *args, input_text=self.model_prompt.toPlainText())
+
+    def _cancel_model(self) -> None:
+        if self.command == "model" and not self.interrupting:
+            self.interrupting = True
+            self.feedback.setText("Cancelando o trabalho e encerrando a VM…")
+            self._sync_controls()
+            self.process.terminate()
+
+    def _save_model_answer(self) -> None:
+        filename, _ = QFileDialog.getSaveFileName(self, "Salvar resposta no Deck", "resposta-colab.md",
+                                                  "Markdown (*.md);;Texto (*.txt)")
+        if filename:
+            content = self.model_answer.toPlainText().encode("utf-8")
+            target = QSaveFile(filename)
+            if not target.open(QIODevice.WriteOnly) or target.write(content) != len(content) or not target.commit():
+                self.feedback.setText("Não foi possível salvar a resposta no arquivo escolhido.")
+            else:
+                self.feedback.setText("Resposta salva no arquivo escolhido.")
 
     def _interrupt(self) -> None:
         if self.command in {"exec", "probe"} and not self.interrupting:

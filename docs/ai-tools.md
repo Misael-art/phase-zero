@@ -98,6 +98,25 @@ mantém seu próprio histórico de código e saída. O painel oferece
 encerramento ao concluir, interrupção com encerramento e parada manual.
 Salve fora da VM os resultados de que precisa antes de encerrar.
 
+Em **Modelos**, escolha **T4 · Qwen2.5-Coder 7B** (`Q4_K_M`) ou
+**G4 · Qwen2.5-Coder 32B** (`Q5_K_M`). Escreva o pedido, anexe até oito
+arquivos UTF-8 se precisar e clique em **Executar modelo**. O pedido e os
+anexos somados têm limite de 20.000 bytes na T4 e 40.000 bytes na G4.
+Na confirmação, confira a transferência para o Colab e o uso de Compute
+Units. O painel verifica a GPU entregue, baixa os pesos e executa a
+inferência dentro da VM com `llama.cpp`. Use **Salvar resposta** para
+guardar no Deck o texto ou patch retornado.
+
+O primeiro pedido em uma VM baixa aproximadamente 5,5 GB na T4 ou
+24,1 GB na G4 dentro do Colab. O painel usa a sessão selecionada quando
+ela corresponde ao perfil. Se precisar criar uma, usa o prazo definido em
+**Sessões** e a encerra ao terminar. Marque **Manter a nova VM ativa após
+receber a resposta** para reaproveitar os pesos em outros pedidos até o
+prazo. Use **Cancelar e encerrar VM** para interromper o trabalho e liberar
+a sessão. [Pesos T4](https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct-GGUF) ·
+[Pesos G4](https://huggingface.co/Qwen/Qwen2.5-Coder-32B-Instruct-GGUF) ·
+[Motor CUDA](https://github.com/ggml-org/llama.cpp/releases/tag/b13132).
+
 O prazo usa um timer temporário do systemd de usuário, armado antes da
 alocação e independente da janela. Depois de reiniciar a máquina, perder
 a sessão do systemd ou perder a rede, confira o estado em **Sessões** ou

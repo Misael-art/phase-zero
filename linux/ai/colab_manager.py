@@ -25,6 +25,7 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(ROOT))
 
 from linux.lib.desktop_entries import desktop_directory, desktop_exec_path
+from linux.ai import colab_models
 
 PACKAGE = "google-colab-cli==0.8.1"
 COLAB_URL = "https://colab.research.google.com/"
@@ -455,6 +456,105 @@ def execute(name: str, file: Path | None, stop_after: bool) -> dict:
     return payload
 
 
+def model_input(preset: str, files: list[Path]) -> dict:
+    limit = colab_models.MODELS[preset]["input_bytes"]
+    prompt = sys.stdin.buffer.read(limit + 1)
+    if len(prompt) > limit:
+        raise ColabError("O pedido excede o limite de texto do perfil.")
+    if not prompt.strip():
+        raise ColabError("Escreva o pedido para o modelo.")
+    if len(files) > 8:
+        raise ColabError("Selecione até oito arquivos de texto por pedido.")
+    budget = limit - len(prompt)
+    attachments = []
+    for path in files:
+        if not path.is_file():
+            raise ColabError("Selecione arquivos regulares para enviar ao Colab.")
+        with path.open("rb") as stream:
+            raw = stream.read(budget + 1)
+        if len(raw) > budget:
+            raise ColabError("O pedido e os anexos excedem o limite de texto do perfil.")
+        attachments.append({"name": path.name, "text": raw.decode("utf-8")})
+        budget -= len(raw)
+    return {"prompt": prompt.decode("utf-8"), "files": attachments}
+
+
+def model_job(preset: str, files: list[Path], session: str | None, minutes: int,
+              allow_usage: bool, keep: bool) -> dict:
+    if not allow_usage:
+        raise ColabError("Confirme o uso de Compute Units e o envio ao Colab (--allow-usage).")
+    try:
+        request = model_input(preset, files)
+    except UnicodeError as exc:
+        raise ColabError("Envie um pedido e arquivos de texto em UTF-8.") from exc
+    if session:
+        if live_lease(session)["gpu"] != preset:
+            raise ColabError(f"Selecione uma sessão {preset} para este modelo.")
+        if session_status(session)["status"] not in {"IDLE", "READY"}:
+            raise ColabError("A sessão selecionada está ocupada. Aguarde o trabalho atual terminar.")
+    leaf = f"pz-model-{secrets.token_hex(16)}.json"
+    payload = {}
+    created = session is None
+    attempted_upload = False
+    old_signal = signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        if created:
+            session = start("modelo", preset, minutes)["name"]
+        lease = live_lease(session)
+        deadline = lease["deadline"] - 20
+        if deadline <= time.time():
+            raise ColabError("O prazo restante da sessão é curto para iniciar este trabalho.")
+        source = Path(colab_models.__file__).read_text(encoding="utf-8")
+        source += f"\nremote_model_task({preset!r}, {leaf!r}, {deadline!r})\n"
+        code = f"exec(compile({source!r}, '<phasezero-colab-model>', 'exec'), {{}})\n"
+        with tempfile.TemporaryDirectory(prefix="model-", dir=state_dir()) as work:
+            local_request = Path(work) / "input.json"
+            local_response = Path(work) / "output.json"
+            local_request.write_text(json.dumps(request, ensure_ascii=False), encoding="utf-8")
+            attempted_upload = True
+            check(colab("upload", "-s", session, str(local_request), leaf, timeout=40),
+                  "Não foi possível enviar o pedido ao Colab.")
+            limit = int(deadline - time.time())
+            if limit <= 0:
+                raise ColabError("O prazo restante da sessão terminou durante o envio.")
+            rc, output = run_workload(["exec", "-s", session, "--timeout", "0"], code, limit)
+            if oauth_url(output) or "Enter the authorization code:" in output:
+                raise ColabError("Conecte sua conta Google novamente.", "login")
+            if rc:
+                raise ColabError("A VM não concluiu a execução do modelo. Confira o estado da sessão.")
+            check(colab("download", "-s", session, leaf, str(local_response), timeout=25),
+                  "Não foi possível receber a resposta do Colab.")
+            response = json.loads(local_response.read_text(encoding="utf-8"))
+            if not isinstance(response, dict) or not (response.get("answer") or response.get("error")):
+                raise ColabError("A VM retornou uma resposta inválida.")
+            payload = {key: str(response[key]) for key in ("answer", "model", "gpu", "error") if key in response}
+    except KeyboardInterrupt:
+        payload = {"error": "Trabalho interrompido.", "code": "interrupted"}
+    except (ColabError, OSError, ValueError) as exc:
+        payload = {"error": str(exc) if isinstance(exc, ColabError) else
+                   "Não foi possível ler os arquivos ou a resposta do modelo.",
+                   "code": getattr(exc, "code", "error")}
+    finally:
+        try:
+            if session and (payload.get("code") == "interrupted" or
+                            (created and (not keep or payload.get("error")))):
+                stop(session)
+                payload["stopped"] = True
+            elif session and attempted_upload:
+                result = colab("rm", "-s", session, leaf, timeout=20)
+                if result.returncode and "File or directory not found" not in result.stdout:
+                    payload["cleanupError"] = "Confira se o arquivo temporário do modelo saiu da VM."
+        except (ColabError, OSError) as exc:
+            payload["cleanupError"] = str(exc) if isinstance(exc, ColabError) else (
+                "Confira o encerramento e os arquivos temporários da VM."
+            )
+        finally:
+            signal.signal(signal.SIGTERM, old_signal)
+    if session:
+        payload["name"] = session
+    return payload
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_subparsers(dest="action")
@@ -477,6 +577,13 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("session")
     run.add_argument("--file", type=Path, required=True)
     run.add_argument("--stop-after", action="store_true")
+    model = actions.add_parser("model", help="Executa um pedido de texto na T4 ou G4. Leia o pedido pelo stdin.")
+    model.add_argument("--gpu", choices=tuple(colab_models.MODELS), required=True)
+    model.add_argument("--session")
+    model.add_argument("--file", type=Path, action="append", default=[])
+    model.add_argument("--minutes", type=int, default=30)
+    model.add_argument("--allow-usage", action="store_true")
+    model.add_argument("--keep", action="store_true", help="Preserva uma VM nova após um pedido bem-sucedido.")
     args = parser.parse_args(argv)
     os.umask(0o077)
     try:
@@ -516,6 +623,8 @@ def main(argv: list[str] | None = None) -> int:
                 payload = execute(args.session, None, False)
             case "exec":
                 payload = execute(args.session, args.file, args.stop_after)
+            case "model":
+                payload = model_job(args.gpu, args.file, args.session, args.minutes, args.allow_usage, args.keep)
             case "acknowledge":
                 with lease_lock(args.session):
                     lease = read_lease(args.session)
