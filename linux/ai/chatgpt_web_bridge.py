@@ -1158,6 +1158,22 @@ class Paths:
         return directory / asset["name"]
 
 
+def find_official_desktop(runner: Runner | None = None) -> str | None:
+    """Recognize the installed Arch build with verified profile isolation."""
+    try:
+        if (OFFICIAL_DESKTOP.resolve(strict=True) != OFFICIAL_DESKTOP_ROOT / "codex-launcher"
+                or not os.access(OFFICIAL_DESKTOP, os.X_OK)
+                or not os.access(OFFICIAL_DESKTOP_ROOT / "ChatGPT", os.X_OK)):
+            return None
+    except (OSError, RuntimeError):
+        return None
+    code, output, _ = (runner or Runner()).run(["/usr/bin/pacman", "-Q", "chatgpt-bin"], timeout=2)
+    package = output.strip().split()
+    if code == 0 and len(package) == 2 and package[0] == "chatgpt-bin" and package[1] in OFFICIAL_DESKTOP_VERSIONS:
+        return str(OFFICIAL_DESKTOP)
+    return None
+
+
 class Bridge:
     def __init__(self, env: dict[str, str] | None = None, runner: Runner | None = None,
                  secret_store: Any | None = None, clock: Callable[[], dt.datetime] = now) -> None:
@@ -4257,19 +4273,7 @@ class Bridge:
             raise BridgeError(f"conector: {connector.get('detail')}", "connector-unavailable")
 
     def official_desktop(self) -> str | None:
-        """Recognize the installed, validated Arch build without relinking its launcher."""
-        try:
-            if (OFFICIAL_DESKTOP.resolve(strict=True) != OFFICIAL_DESKTOP_ROOT / "codex-launcher"
-                    or not os.access(OFFICIAL_DESKTOP, os.X_OK)
-                    or not os.access(OFFICIAL_DESKTOP_ROOT / "ChatGPT", os.X_OK)):
-                return None
-        except (OSError, RuntimeError):
-            return None
-        code, output, _ = self.runner.run(["/usr/bin/pacman", "-Q", "chatgpt-bin"], timeout=2)
-        package = output.strip().split()
-        if code == 0 and len(package) == 2 and package[0] == "chatgpt-bin" and package[1] in OFFICIAL_DESKTOP_VERSIONS:
-            return str(OFFICIAL_DESKTOP)
-        return None
+        return find_official_desktop(self.runner)
 
     def desktop_runtime(self) -> tuple[str, str] | None:
         if official := self.official_desktop():

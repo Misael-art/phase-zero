@@ -493,7 +493,9 @@ class CodexProfiles:
         if row["id"] == "current":
             return
         base = self.profile_base(row)
+        native_desktop = base / "desktop/native"
         paths = [self.root, self.runtime_root, base, *(base / name for name in ("native", "web", "browser", "desktop")),
+                 native_desktop, *(native_desktop / name for name in ("config", "state", "cache", "electron")),
                  *(base / "web" / name for name in ("core-home", "codex-home", "launcher-data", "packages"))]
         if any(path.is_symlink() for path in paths):
             raise ProfileError("Perfil redirecionado por link simbólico; acesso bloqueado para preservar contas.")
@@ -653,10 +655,11 @@ class CodexProfiles:
             profiles.append({**row, "nativeCredential": "present" if credential else "unknown",
                              "session": "unverified", "quota": "unknown", "web": web,
                              "webConfigured": web["configured"], "webAccess": self.web_access(row)})
+        web_desktop = self.bridge(self._current).desktop_runtime()
         return {"schemaVersion": 1, "profiles": profiles,
             "cliInstalled": bool(shutil.which("codex", path=self.env.get("PATH"))),
-            "desktopInstalled": bool(shutil.which("codex-desktop", path=self.env.get("PATH"))),
-            "webDesktopAvailable": self.bridge(self._current).desktop_runtime() is not None}
+            "desktopInstalled": bool(web_desktop or shutil.which("codex-desktop", path=self.env.get("PATH"))),
+            "webDesktopAvailable": web_desktop is not None}
 
     @staticmethod
     def icon_svg(row: dict, *, web_color: str | None = None) -> str:
@@ -703,25 +706,41 @@ class CodexProfiles:
             command = [browser, f"--user-data-dir={profile}", f"--class=phasezero-codex-{profile_id}-browser",
                        "--new-window", "https://chatgpt.com/codex"]
         elif surface == "desktop":
+            from linux.ai.chatgpt_web_bridge import find_official_desktop, focus_desktop_instance
+
+            isolated = profile_id != "current"
             executable = shutil.which("codex-desktop", path=env.get("PATH"))
-            if not executable:
-                raise ProfileError("Codex Desktop não instalado; use Preparar Codex Desktop no painel.")
-            if profile_id != "current":
+            if isolated:
                 self.check_desktop_socket_path(self.native_home(row))
-                if not self.desktop_profiles_supported():
+            if executable and (not isolated or self.desktop_profiles_supported()):
+                command = [executable]
+                if isolated:
+                    with socket.socket() as probe:
+                        probe.settimeout(0.2)
+                        port = int(env["CODEX_WEBVIEW_PORT"])
+                        if probe.connect_ex(("127.0.0.1", port)) == 0:
+                            pid = focus_desktop_instance(env)
+                            if pid is not None:
+                                return {"started": False, "focused": True, "profileId": profile_id,
+                                        "surface": surface, "pid": pid}
+                            raise ProfileError("Janela deste perfil já aberta ou porta ocupada. Selecione a janela pelo ícone da conta.")
+                    command.append("--new-instance")
+            elif official := find_official_desktop():
+                command = [official]
+                if isolated:
+                    electron = Path(env.pop("CODEX_ELECTRON_USER_DATA_DIR"))
+                    _private(electron.parent)
+                    _private(electron)
+                    env.pop("CODEX_WEBVIEW_PORT")
+                    env.pop("CODEX_MULTI_LAUNCH_PORT_RANGE")
+                    env["CODEX_ELECTRON_USER_DATA_PATH"] = str(electron)
+                    command.append(f"--user-data-dir={electron}")
+            else:
+                if executable:
                     raise ProfileError("Launcher Desktop sem isolamento de múltiplas contas comprovado. CLI continua disponível.")
-                with socket.socket() as probe:
-                    probe.settimeout(0.2)
-                    if probe.connect_ex(("127.0.0.1", int(env["CODEX_WEBVIEW_PORT"]))) == 0:
-                        from linux.ai.chatgpt_web_bridge import focus_desktop_instance
-                        pid = focus_desktop_instance(env)
-                        if pid is not None:
-                            return {"started": False, "focused": True, "profileId": profile_id,
-                                    "surface": surface, "pid": pid}
-                        raise ProfileError("Janela deste perfil já aberta ou porta ocupada. Selecione a janela pelo ícone da conta.")
-            command = [executable]
-            if profile_id != "current":
-                command += ["--new-instance", f"--class=phasezero-codex-{profile_id}"]
+                raise ProfileError("Codex Desktop não instalado; use Preparar Codex Desktop no painel.")
+            if isolated:
+                command.append(f"--class=phasezero-codex-{profile_id}")
         else:
             raise ProfileError("Superfície desconhecida.")
         process = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,

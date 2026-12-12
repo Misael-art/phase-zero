@@ -219,6 +219,46 @@ def test_native_and_browser_launches_target_only_selected_account(manager):
     assert b["id"] not in " ".join(spawned[2][0])
 
 
+@pytest.mark.parametrize("community", (None, "/bin/codex-desktop"))
+def test_native_desktop_reuses_validated_chatgpt_with_isolated_storage(manager, monkeypatch, community):
+    from linux.ai import chatgpt_web_bridge
+
+    manager.env["CODEX_ELECTRON_USER_DATA_PATH"] = str(manager.home / "primary-electron")
+    row = manager.add("Secondary account")
+    official = "/usr/bin/chatgpt"
+    monkeypatch.setattr(chatgpt_web_bridge, "find_official_desktop", lambda *_: official)
+    monkeypatch.setattr(manager, "desktop_profiles_supported", lambda: False)
+    with patch("shutil.which", return_value=community), \
+         patch("socket.socket", side_effect=AssertionError("community port must not be probed")), \
+         patch("subprocess.Popen") as spawn:
+        spawn.return_value.pid = 321
+        result = manager.launch(row["id"], "desktop")
+        assert manager.status()["desktopInstalled"] is True
+    electron = manager.profile_base(row) / "desktop/native/electron"
+    assert result["started"] and result["pid"] == 321
+    assert spawn.call_args.args[0] == [official, f"--user-data-dir={electron}",
+                                       f"--class=phasezero-codex-{row['id']}"]
+    env = spawn.call_args.kwargs["env"]
+    assert env["CODEX_HOME"] == str(manager.native_home(row))
+    assert env["CODEX_ELECTRON_USER_DATA_PATH"] == str(electron)
+    assert "CODEX_WEBVIEW_PORT" not in env
+    assert electron.stat().st_mode & 0o777 == 0o700
+    assert not (manager.home / "primary-electron").exists()
+    assert not manager.bridge(row).paths.root.exists()
+
+
+def test_native_desktop_blocks_redirected_electron_storage(manager):
+    row = manager.add("Secondary account")
+    electron = manager.profile_base(row) / "desktop/native/electron"
+    electron.parent.mkdir(parents=True)
+    primary = manager.home / "primary-electron"
+    primary.mkdir()
+    electron.symlink_to(primary)
+    with patch("subprocess.Popen", side_effect=AssertionError("must not start with shared storage")):
+        with pytest.raises(ProfileError, match="Perfil redirecionado"):
+            manager.launch(row["id"], "desktop")
+
+
 def test_stopping_one_web_profile_never_stops_another_profiles_scope():
     runner = Runner()
     calls = []
