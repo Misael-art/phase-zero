@@ -230,11 +230,13 @@ def test_native_desktop_reuses_validated_chatgpt_with_isolated_storage(manager, 
     monkeypatch.setattr(manager, "desktop_profiles_supported", lambda: False)
     monkeypatch.setattr(manager, "web_snapshot", lambda row: {"configured": False})
     with patch("shutil.which", return_value=community), \
+         patch.object(manager, "check_desktop_socket_path") as check_socket_path, \
          patch("socket.socket", side_effect=AssertionError("community port must not be probed")), \
          patch("subprocess.Popen") as spawn:
         spawn.return_value.pid = 321
         result = manager.launch(row["id"], "desktop")
         assert manager.status()["desktopInstalled"] is True
+    check_socket_path.assert_called_once_with(manager.native_home(row))
     electron = manager.profile_base(row) / "desktop/native/electron"
     assert result["started"] and result["pid"] == 321
     assert spawn.call_args.args[0] == [official, f"--user-data-dir={electron}",

@@ -1,5 +1,33 @@
 # Continuidade PhaseZero em host limpo — 2026-10-24
 
+## Perfis Codex Desktop com chatgpt-bin no Deck — 2026-12-12
+
+O atalho de perfil secundário exigia `codex-desktop`, ausente no Deck.
+O gerenciador agora reaproveita a versão validada de `chatgpt-bin`, com
+`CODEX_HOME`, armazenamento do Chromium e XDG exclusivos do perfil. O
+atalho Desktop existente foi redirecionado ao checkout corrigido, com backup
+no ledger de usuário. O PR #132 recebeu `bd7c2e3` e `d77c57b` por avanço da
+branch registrada.
+
+Os três cenários de regressão passaram em verificação focal. Após admissão
+pelo Fôlego (2048 MiB de RAM e 512 MiB de disco), o atalho da Área de trabalho
+abriu janela própria no KDE do Deck com `chatgpt-bin 26.1120.41243-1`. O KWin
+confirmou PIDs distintos e o processo principal manteve a mesma identidade.
+O perfil secundário abriu sem sessão autenticada. O login segue pela nova janela.
+Após nova admissão pelo Fôlego, o KWin fechou apenas a janela secundária.
+O mesmo atalho reabriu uma janela do perfil no processo Chromium existente.
+O PID, o início e a janela do Codex original permaneceram iguais.
+
+O CI do PR em `d77c57b` encontrou duas falhas na fixture do launcher:
+o diretório temporário do runner excedia o limite de 107 bytes do socket.
+A fixture agora verifica a chamada ao guard usando o perfil selecionado.
+O teste específico do limite continua exercitando o guard real.
+
+A última release publicada segue `v1.22.16` (beta). O fix aguarda CI verde
+e integração em `main`. A execução de CI `48923649422` também registrou
+falhas em Arch, Pester, testes shell, catálogo Python e inicialização do
+DeepSeek Harness no Windows. Os workflows do repositório permanecem ativos.
+
 ## Codex Web Full por padrão — 29/11/2026
 
 Incremento PXA-010 na branch `codex/clean-host-dev-bootstrap`, base
