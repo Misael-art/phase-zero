@@ -228,6 +228,7 @@ def test_native_desktop_reuses_validated_chatgpt_with_isolated_storage(manager, 
     official = "/usr/bin/chatgpt"
     monkeypatch.setattr(chatgpt_web_bridge, "find_official_desktop", lambda *_: official)
     monkeypatch.setattr(manager, "desktop_profiles_supported", lambda: False)
+    monkeypatch.setattr(manager, "web_snapshot", lambda row: {"configured": False})
     with patch("shutil.which", return_value=community), \
          patch("socket.socket", side_effect=AssertionError("community port must not be probed")), \
          patch("subprocess.Popen") as spawn:
