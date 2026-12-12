@@ -138,7 +138,7 @@ def test_web_plan_defaults_and_policy_changes_are_scoped_to_selected_account(pan
     from PySide6.QtWidgets import QComboBox
     policies = {p.property("profileId"): p for p in widget.findChildren(QComboBox, "codexProfileWebPolicy")}
     setup = {p.property("profileId"): p for p in widget.findChildren(QPushButton, "codexProfileWebSetup")}
-    assert setup[a["id"]].isEnabled() and not setup[b["id"]].isEnabled()
+    assert not setup[a["id"]].isEnabled() and b["id"] not in setup
     assert all(p.currentData() == "auto" for p in policies.values())
     actions = []
     widget.action_requested.connect(actions.append)
@@ -151,6 +151,13 @@ def test_web_plan_defaults_and_policy_changes_are_scoped_to_selected_account(pan
     tool.click()
     assert actions[-1].args[-4:] == ("web-tools", a["id"], "--action", "status")
     assert not actions[-1].mutable
+    import_button = next(p for p in widget.findChildren(QPushButton)
+                         if p.property("webRole") == "codexProfileWebImport"
+                         and p.property("profileId") == a["id"])
+    import_button.click()
+    assert actions[-1].args[-5:] == ("web-archive", a["id"], "import", "--file", "{input}")
+    assert actions[-1].parameters[0].kind == "file"
+    assert actions[-1].links[0][1].endswith(".AppImage")
 
 
 

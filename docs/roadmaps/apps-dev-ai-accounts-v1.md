@@ -3028,9 +3028,17 @@ O host ainda falha em `full-runtime`: o launcher 6.1.8 não completou turno
 com MCP sob o sandbox read-only do perfil isolado. `launcher-mode` permanece
 browser-only. O presente ajuste corrige diagnóstico e copy, não declara
 Full funcional. Chrome da conta não estava exposto ao controle desta sessão;
-permissão real de plugin não foi observada. Reavaliar o plano de MCP local
-read/fetch após essa prova: a restrição por plano que o motivou foi
-superada pela documentação atual, embora o escopo restrito continue opção.
+permissão real de plugin não foi observada. Reavaliar o escopo de MCP local
+após confirmar a superfície, a conta e as permissões do workspace.
+
+**Curadoria de 2026-11-05.** A disponibilidade documentada para servidores MCP
+personalizados no ChatGPT Web inclui leitura e busca para Pro e Full MCP para
+Business e Enterprise/Edu. O guia de integração descreve escrita sujeita às
+permissões da superfície. No bridge PhaseZero, `write-unverified` registra que
+a capacidade dessa rota ainda precisa de prova. Runtime compatível,
+autorização e teste reversível continuam como gates.
+[Disponibilidade no ChatGPT Web](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt)
+e [guia de plugins MCP](https://developers.openai.com/api/docs/guides/custom-mcp-server).
 
 Prova hermética: `tests/test_chatgpt_web_bridge.py` e
 `tests/test_chatgpt_web_card.py`: 62 passaram; caso Pro confirma próximo gate
@@ -3558,3 +3566,69 @@ no endpoint oficial e na UI; desconectar/expirar e desligar rede; verificar que 
 ficam desconhecidos. Na bandeja real, manter coleta lenta simulada, interagir com menu e
 fechar; confirmar processo coletor encerrado. Não usar conta privada como fixture automática.
 Evidência e resultados do lote: handoff `clean-host-development-20261024.md`.
+
+### PXA-010 · Jornada privada Codex Web com Full por padrão — 2026-11-29
+
+Estado `in_progress`. Rota em **Contas e conexões → Contas Codex**, por
+perfil habilitado. **Full** é a escolha inicial para preparar e abrir.
+**Somente Web** exige escolha explícita. A preparação pode chegar ao transporte
+Web enquanto Full aguarda um requisito. Nesse estado a abertura padrão fica
+bloqueada e o diagnóstico mostra o próximo passo.
+
+| Achado da auditoria | Mudança e aceite |
+|---|---|
+| O preflight básico passava mesmo sem `codex-desktop`. BigLinux tinha `chatgpt-bin`, sem launcher compatível comprovado. | `plan --target cli\|desktop` verifica o executável da superfície. Desktop dedicado também verifica isolamento do launcher e Electron. Ausência sinalizada antes de abrir ou preparar para Desktop. |
+| O `fetch` principal tentava baixar 191.617.657 bytes apesar do limite de 70 MB. Conta dedicada usava outro caminho e falhava no terminal. | Plano único exibe versão, origem, tamanho, SHA-256 e destino. Importação seleciona arquivo local, valida e publica por rename com modo 0400. Contas dedicadas reaproveitam somente o arquivo verificado. Atualização confere o candidato antes de mudar o pin e conserva retomada local e backups. |
+| Preparação forçava conversa nova por turno, inclusive com preferência explícita e navegador manual. | Workaround #956 restrito a 6.1.17 em automático e preferência ausente. Preservar preferências explícitas. Mostrar conflito manual + conversa nova quando já existir e orientar recuperação. |
+| Abertura tentava conectar ferramentas implicitamente. Verificação de transporte e turno de texto eram confundidos com execução de ferramenta; checklist dizia somente leitura mesmo com política herdada. | Preparar/login, abrir, conectar, verificar e testar têm ações próprias. Gate observa sessão, rota, elegibilidade, chave no cofre, túnel e conector. Exibir sandbox e aprovação do perfil. O teste consentido comprova uma leitura por evento e retorno do valor aleatório do arquivo descartável. Escrita continua com aceite próprio. |
+| Atualizar a tela relia o SHA-256 do AppImage e de toda a extração. | UI usa resumo sem revalidar a árvore. Opções de verificação e operações de instalação conferem integridade. Para aceitar uma extração instalada, o registro deve pertencer ao SHA-256 do AppImage selecionado. |
+
+**Aceite real pendente.** Versão auditada permanece 6.1.14. Candidato 6.2.0
+publicado em 23/11/2026, Linux x64, 191.645.802 bytes, SHA-256
+`b6d563a03e4d9df800f9280ed530e1d4ef053e5f5f473ae22d61563d81544d03`.
+`update --check` apresenta metadados publicados e `update --package ARQUIVO`
+usa o AppImage escolhido. Antes de promover o pin padrão, executar em conta de
+teste autorizada com launcher Desktop compatível e CLI, validar login, reabertura,
+conector, leitura real de ferramenta, fluxo de aprovação e escrita reversível,
+e restaurar a rota na falha. Confirmar atualização e retomada após interrupção.
+G2/Windows e publicação no catálogo continuam condicionados aos gates PXA-010.
+[Release 6.2.0](https://github.com/miuuyy/codex-chatgpt-web/releases/tag/v6.2.0)
+[Validação upstream do modo manual](https://github.com/miuuyy/codex-chatgpt-web/blob/v6.1.14/src/adapters/chatgpt-web/index.ts#L377-L384).
+
+#### Retomada no Steam Deck com ChatGPT Desktop Linux
+
+O gerenciador de contas reconhece `chatgpt-bin 26.1120.41243-1` como
+launcher da janela Web. O perfil Web recebe seu próprio `CODEX_HOME`,
+diretório Chromium e configuração XDG. O pacote comunitário continua
+disponível como alternativa quando suporta múltiplas instâncias. Uma
+versão oficial diferente exige validação antes de entrar na lista.
+O plano Desktop verifica o mesmo launcher usado na abertura.
+
+O painel registra o aceite experimental e prepara a versão auditada
+a partir do AppImage encontrado em Downloads. `setup` confere tamanho
+e SHA-256 antes de importar e extrai com um único processador.
+Arquivos em outro local ainda podem ser importados pela seleção manual.
+O download acima de 70 MB, o login, o vínculo do conector e o depósito
+da chave de uso do túnel continuam ações do operador. O Full mantém
+os gates de aprovações e do teste de ferramenta explícito.
+
+Na criação de um conector novo, o ChatGPT precisa inspecionar ferramentas
+com o túnel ativo. **Conectar Full** pode manter o túnel pronto por até
+cinco minutos enquanto o operador cadastra o conector com o nome previsto.
+Só confirma Full após verificar o vínculo. Se o prazo expira, restaura
+a configuração anterior. No CLI, use `tools enable --connector-wait 300
+--connector-name-suffix NOME`; o nome publicado começa por `Codex `.
+
+O runtime 6.1.14 copia a entrada da chave para `core-home/secrets`.
+O PhaseZero monta esse diretório a partir do tmpfs privado nas unidades
+de configuração e execução. Em cada inicialização Full, lê a chave do
+cofre e prepara somente a cópia em memória. Se o diretório persistente
+já contém segredos de uma ativação anterior, a ativação é recusada para
+revisão e rotação. A sessão normal do Codex tem seu próprio túnel e perfil.
+
+O botão de guardar chave abre um campo gráfico oculto quando KDialog
+está disponível. O cofre rejeita texto com controles de terminal e
+mantém a chave existente se a nova entrada for inválida. A ativação
+também valida o formato de chaves já guardadas antes de tocar na rota.
+O rollback restaura os registros de integração upstream junto com os
+arquivos de configuração.

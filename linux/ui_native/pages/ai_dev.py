@@ -11,8 +11,10 @@ from PySide6.QtWidgets import (
 )
 
 from ..command_runner import CommandRunner
-from ..models import ActionSpec
+from ..models import ActionParameter, ActionSpec
 from ..widgets import SectionHeader, themed_icon
+from .antigravity import CONFIGURE_ID as ANTIGRAVITY_CONFIGURE_ID, INSTALL_ID as ANTIGRAVITY_INSTALL_ID
+from .antigravity import STATUS_ID as ANTIGRAVITY_STATUS_ID
 from .base import BasePage
 from .memory import MemoryCard, STATUS_ID as MEMORY_STATUS_ID
 from .economy import EconomyCard, STATUS_ID as ECONOMY_STATUS_ID
@@ -43,6 +45,8 @@ _PRIMARY_IDS = {
     "ai.desktop.updates.off",
     "ai.codex-update",
     "ai.desktop.codex.apply",
+    ANTIGRAVITY_STATUS_ID,
+    ANTIGRAVITY_CONFIGURE_ID,
     "ai.mcp-sync",
     "ai.compat",
     "ai.memory",
@@ -98,29 +102,29 @@ _BRIDGE_ARGS = ("ai", "chatgpt-web")
 _BRIDGE_STAGES = {
     "opted-in": "aceito, ainda não instalado",
     "package-verified": "instalado, ainda não configurado",
+    "package-present": "pacote presente, integridade a conferir",
     "launcher-configured": "configurado, mas desligado",
     "web-model": "modelo Web ativo (sem ferramentas locais)",
     "tools-experimental": "modelo Web com ferramentas (experimental)",
 }
 _BRIDGE_BUTTONS = (
     # object name, label, command, mutable, what changes
-    ("chatgptWebOpen", "Abrir Web", ("desktop",), False, ""),
+    ("chatgptWebOpen", "Abrir Full", ("desktop",), False, ""),
     ("chatgptWebSetup", "Preparar ou reparar", ("setup", "--login-wait", "0"), True,
-     "Inicia o launcher isolado e o bridge local e religa a rota no perfil dedicado. "
-     "O ~/.codex do seu Codex normal não é alterado."),
+     "Prepara Full no perfil dedicado. Para importar o pacote ou fazer login, use Contas Codex."),
     ("chatgptWebTools", "Ver requisitos", ("tools", "status"), False, ""),
     ("chatgptWebToolsOn", "Ligar ferramentas", ("tools", "enable"), True,
      "Troca o launcher isolado para o modo com ferramentas, confere túnel e conector e "
-     "volta sozinho ao modo Web se algo falhar. O Codex segue no sandbox somente leitura."),
+     "restaura a configuração anterior se algo falhar. Usa o sandbox do perfil."),
     ("chatgptWebToolsOff", "Desligar ferramentas", ("tools", "disable"), True,
      "Volta ao modo Web e encerra o túnel. O ~/.codex do seu Codex normal não é alterado."),
     ("chatgptWebSmoke", "Testar modelo (1 mensagem)", ("smoke",), True,
      "Envia um turno real pelo bridge. Gasta uma mensagem da sua conta ChatGPT."),
-    ("chatgptWebUpdate", "Atualizar app", ("update",), True,
-     "Baixa a versão mais nova do Codex Web GPT, confere o SHA-256 publicado na release, "
-     "migra a integração e religa o launcher isolado. Feche somente o Codex do perfil Web "
-     "antes; login e preferências são mantidos. Se uma atualização ficou incompleta, "
-     "conclui com o pacote local já conferido; clique novamente para retomar."),
+    ("chatgptWebToolProbe", "Testar ferramenta", ("tools", "test", "--acknowledge-turn"), True,
+     "Usa um turno da conta para ler um arquivo descartável e comprovar a chamada de ferramenta."),
+    ("chatgptWebUpdate", "Atualizar app", ("update", "--package", "{input}"), True,
+     "Importa o AppImage selecionado, confere o SHA-256 e migra a integração. "
+     "Feche o Codex do perfil Web antes. Para retomar após a importação, deixe o campo vazio."),
     ("chatgptWebDisable", "Desligar", ("disable",), True,
      "Restaura a rota do perfil dedicado e encerra o launcher. O ~/.codex do seu Codex "
      "normal não é alterado; o login do ChatGPT no launcher é mantido."),
@@ -179,6 +183,11 @@ class AiDevPage(BasePage):
         layout.addWidget(self._build_hero())
         self.overview = AiOverview(self)
         layout.addWidget(self.overview)
+        if ANTIGRAVITY_INSTALL_ID in self.by_id:
+            layout.addWidget(self._agent_card(
+                "Google Antigravity", "Aplicativo do Google com memória local", "antigravity",
+                ANTIGRAVITY_INSTALL_ID, "Ver Antigravity", "", "",
+            ))
         layout.addWidget(self._build_quota_card())
         cards = QGridLayout()
         cards.setContentsMargins(0, 0, 0, 0)
@@ -463,6 +472,10 @@ class AiDevPage(BasePage):
         self.quota_card = card
         return card
 
+    def parameter_defaults(self, action):
+        card = getattr(self, "memory_card", None)
+        return card.parameter_defaults(action) if card is not None else None
+
     def _fetch_quota(self) -> None:
         if not self.status_loader.running(_QUOTA_STATUS_ID):
             self.status_loader.fetch(_QUOTA_STATUS_ID, ["ai", "quota", "status", "--json"])
@@ -514,8 +527,13 @@ class AiDevPage(BasePage):
             badge.setProperty("quotaLevel", item.get("level") or "")
             parts = ["Observação vencida · use Atualizar" if item.get("freshness") == "expired" else countdown(item.get("resetsAt"), now)]
             if item.get("seenAt"):
-                parts.append(f"observado: {item['seenAt']}")
-            if item.get("source"):
+                try:
+                    seen = dt.datetime.fromisoformat(str(item["seenAt"]).replace("Z", "+00:00"))
+                    parts.append(f"observado às {seen.astimezone().strftime('%H:%M de %d/%m')}")
+                except ValueError:
+                    parts.append(f"observado: {item['seenAt']}")
+            # Origem é identificador técnico do coletor: só no modo avançado.
+            if item.get("source") and self._advanced_mode:
                 parts.append(f"origem: {item['source']}")
             if item.get("error"):
                 parts.append(str(item["error"]))
@@ -617,11 +635,13 @@ class AiDevPage(BasePage):
             self.codex_update.setEnabled(not running and getattr(self, "_codex_mismatch", False))
         if self.codex_desktop_update is not None:
             self.codex_desktop_update.setEnabled(not running and getattr(self, "_codex_desktop_ready", False))
+        external = getattr(self, "_claude_external", False)
         if self.desktop_install is not None:
-            self.desktop_install.setVisible(installed is False)
-            self.desktop_install.setEnabled(not running and installed is False)
+            # Já existe por outro canal: não oferecer segunda cópia.
+            self.desktop_install.setVisible(installed is False and not external)
+            self.desktop_install.setEnabled(not running and installed is False and not external)
         if self.desktop_update is not None:
-            self.desktop_update.setVisible(installed is not False)
+            self.desktop_update.setVisible(installed is not False and not external)
             self.desktop_update.setEnabled(not running and installed is True)
         self.desktop_check.setEnabled(not running and installed is True and not self.status_loader.running(_CLAUDE_CHECK_ID))
         self.desktop_auto.setEnabled(not running and installed is True and self._updates_on is not None)
@@ -669,11 +689,17 @@ class AiDevPage(BasePage):
                                   f"● Codex Desktop {desktop_version} · estado da atualização desconhecido", "warning")
         claude = payload.get("claudeDesktop") if isinstance(payload.get("claudeDesktop"), dict) else {}
         installed = claude.get("installed") if isinstance(claude.get("installed"), bool) else None
+        external = str(claude.get("externalInstall") or "")
         self._claude_installed = installed
+        self._claude_external = bool(external)
         enabled = (payload.get("updater") or {}).get("timerEnabled")
         self._updates_on = enabled if isinstance(enabled, bool) else None
         if installed is None:
             self._set_label_state(self.desktop_state, "● Instalação desconhecida · use Atualizar para verificar", "warning")
+        elif not installed and external:
+            self._set_label_state(self.desktop_state,
+                                  "● Claude Desktop já instalado fora do PhaseZero · atualize pelo canal que o instalou",
+                                  "success")
         elif not installed:
             self._set_label_state(self.desktop_state, "● Claude Desktop não instalado", "info")
         elif claude.get("launcherManaged") is False:
@@ -890,15 +916,22 @@ class AiDevPage(BasePage):
         actions.setHorizontalSpacing(8)
         actions.setVerticalSpacing(8)
         for index, (name, label, command, mutable, impact) in enumerate(_BRIDGE_BUTTONS):
+            updating = name == "chatgptWebUpdate"
             action = ActionSpec(
                 id="private.chatgpt-web." + "-".join(part for part in command
-                                                     if not part.startswith("-")
+                                                     if not part.startswith(("-", "{"))
                                                      and not part.isdigit()),
                 category="IA & Dev",
                 title=f"ChatGPT Web no Codex — {label}", description=impact or label,
                 args=(*_BRIDGE_ARGS, *command), icon="applications-development",
-                mutable=mutable, preview_args=(*_BRIDGE_ARGS, "status") if mutable else None,
+                mutable=mutable, preview_args=(
+                    (*_BRIDGE_ARGS, "update", "--check") if updating else
+                    (*_BRIDGE_ARGS, "status", "--summary") if mutable else None),
                 preview_kind_override="state" if mutable else "", impact=impact,
+                parameters=(ActionParameter("input", "AppImage baixado", "file", required=False),)
+                if updating else (),
+                links=(("Releases do Codex Web GPT",
+                        "https://github.com/miuuyy/codex-chatgpt-web/releases/latest"),) if updating else (),
                 visibility="advanced", timeout_s=600 if mutable else 0,
             )
             button = QPushButton(label)
@@ -943,10 +976,11 @@ class AiDevPage(BasePage):
                    else " pela preferência desta conta.")
                 + " Ajuste em Contas e conexões → Contas Codex.")
         starting = {"chatgptWebOpen", "chatgptWebSetup", "chatgptWebToolsOn",
-                    "chatgptWebSmoke", "chatgptWebUpdate"}
+                    "chatgptWebSmoke", "chatgptWebToolProbe", "chatgptWebUpdate"}
         for name, button in self._bridge_buttons.items():
             button.setEnabled(not running and (enabled or name not in starting)
-                              and (name != "chatgptWebOpen" or self._bridge_ready))
+                              and (name != "chatgptWebOpen" or self._bridge_ready)
+                              and (name != "chatgptWebToolProbe" or getattr(self, "_bridge_full", False)))
             if not enabled and name in starting:
                 button.setToolTip("Codex Web desabilitado nesta conta. Padrão automático habilita "
                                   "Pro/Pro Lite; ajuste Acesso Web em Contas e conexões → Contas Codex.")
@@ -962,7 +996,12 @@ class AiDevPage(BasePage):
         label = _BRIDGE_STAGES.get(stage, stage or "estado desconhecido")
         running = bool(node("launcher").get("active") and node("route").get("active")
                        and payload.get("daemonListening"))
-        self._bridge_ready = running
+        wants_full = payload.get("desiredMode", "full") == "full"
+        self._bridge_full = bool(running and payload.get("upstreamMode") == "full"
+                                 and node("toolsGate").get("ready"))
+        self._bridge_ready = self._bridge_full if wants_full else bool(
+            running and payload.get("upstreamMode") == "browser-only")
+        self._bridge_buttons["chatgptWebOpen"].setText("Abrir Full" if wants_full else "Abrir somente Web")
         self._bridge_buttons["chatgptWebSetup"].setText(
             "Reparar" if running else "Preparar ou reparar")
         login = {"enabled": "inicia com o login", "off": "início no login desligado",
@@ -972,9 +1011,10 @@ class AiDevPage(BasePage):
             self._set_bridge_state(
                 "● Atenção: o ~/.codex do seu Codex normal aponta para um bridge local. "
                 "A ponte nunca faz isso; confira a configuração.", "error")
-        elif running and payload.get("upstreamMode") == "full":
-            self._set_bridge_state("● Web ativo — ferramentas em verificação"
-                                   + (f"; {login}" if login else ""), "warning")
+        elif self._bridge_full:
+            self._set_bridge_state("● Full conectado" + (f" · {login}" if login else ""), "success")
+        elif running and wants_full:
+            self._set_bridge_state("● Transporte Web ativo · Full pendente", "warning")
         elif running:
             self._set_bridge_state(f"● Pronto — {label}" + (f"; {login}" if login else ""),
                                    "success")
@@ -1015,8 +1055,12 @@ class AiDevPage(BasePage):
             elif gate_detail:
                 self.bridge_tools.setText(f"Com ferramentas: bloqueado — {gate_detail}.")
             else:
-                self.bridge_tools.setText("Com ferramentas: conexão ativa. Acesso ao host respeita "
-                                          "sandbox e aprovações do perfil. Abrir já usa este modo.")
+                sandbox = node("toolsGate").get("sandbox") or {}
+                test = node("lastToolTest")
+                self.bridge_tools.setText(f"Sandbox {sandbox.get('effectiveSandbox') or 'a verificar'} · "
+                                          f"aprovação {sandbox.get('effectiveApproval') or 'a verificar'}. "
+                                          + ("Leitura de ferramenta confirmada." if test.get("ok") else
+                                             "Execução de ferramenta a testar."))
         elif isinstance(blockers, list) and blockers:
             self.bridge_tools.setText(f"Com ferramentas: bloqueado — {blockers[0]}.")
         elif gate_id == "plan-full":
@@ -1060,6 +1104,21 @@ class AiDevPage(BasePage):
             self._status_labels: dict[str, QLabel] = {}
         self._status_labels[key] = label
 
+    def _on_antigravity_status(self, payload: object) -> None:
+        label = getattr(self, "_status_labels", {}).get("antigravity")
+        if label is None:
+            return
+        if not isinstance(payload, dict) or payload.get("hasStatus") is not True:
+            label.setText("Estado indisponível · abra o aplicativo no catálogo para tentar de novo")
+        elif payload.get("installationState") == "absent":
+            label.setText("Instalação pendente · baixe o pacote oficial e importe pelo PhaseZero")
+        elif payload.get("installationState") == "present":
+            memory = payload.get("memory") if isinstance(payload.get("memory"), dict) else {}
+            ready = memory.get("mcpConfigured") is True and memory.get("hooksConfigured") is True
+            label.setText("Instalado · ai-memory configurado" if ready else "Instalado · ai-memory pendente")
+        else:
+            label.setText("Instalação ainda não verificada")
+
     def _action_button(self, action_id: str, label: str, *, primary: bool, direct: bool = False) -> QPushButton | None:
         action = self.by_id.get(action_id)
         if action is None:
@@ -1085,6 +1144,9 @@ class AiDevPage(BasePage):
         self._set_state("info")
         self.status_loader.fetch_action(action)
         self.status_loader.fetch("private.bonsai.status", ["ai", "claude", "bonsai-status"])
+        antigravity = self.by_id.get(ANTIGRAVITY_STATUS_ID)
+        if antigravity is not None:
+            self.status_loader.fetch_action(antigravity)
         self._fetch_quota()
         self._fetch_harness()
         self.memory_card.fetch()
@@ -1093,7 +1155,7 @@ class AiDevPage(BasePage):
             self.status_loader.fetch(_DESKTOP_STATUS_ID, ["ai", "desktop", "status"])
         self.bridge_card.setVisible(_bridge_opted_in())
         if not self.bridge_card.isHidden() and not self.status_loader.running(_BRIDGE_STATUS_ID):
-            self.status_loader.fetch(_BRIDGE_STATUS_ID, [*_BRIDGE_ARGS, "--json", "status"])
+            self.status_loader.fetch(_BRIDGE_STATUS_ID, [*_BRIDGE_ARGS, "--json", "status", "--summary"])
 
     def _set_state(self, state: str) -> None:
         self.state_label.setProperty("state", state)
@@ -1102,6 +1164,9 @@ class AiDevPage(BasePage):
 
     def _on_status_ready(self, action_id: str, _stdout: str, parsed: object) -> None:
         self.overview.update_status(action_id, parsed)
+        if action_id == ANTIGRAVITY_STATUS_ID:
+            self._on_antigravity_status(parsed)
+            return
         if action_id == ECONOMY_STATUS_ID:
             self.economy_card.update_status(parsed) if isinstance(parsed, dict) else self.economy_card.failed()
             return
@@ -1252,6 +1317,9 @@ class AiDevPage(BasePage):
 
     def _on_status_failed(self, action_id: str, message: str) -> None:
         self.overview.update_status(action_id, None)
+        if action_id == ANTIGRAVITY_STATUS_ID:
+            self._on_antigravity_status(None)
+            return
         if action_id == ECONOMY_STATUS_ID:
             self.economy_card.failed()
             return

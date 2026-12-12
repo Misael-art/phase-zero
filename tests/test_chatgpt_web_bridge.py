@@ -115,7 +115,7 @@ class FakeRunner:
         target.write_bytes(self.download_bytes)
 
     def port_in_use(self, port):
-        return self.port_busy
+        return self.port_busy and (port == DEFAULT_PORT or port >= 24000)
 
     def spawn(self, args, env):
         self.spawned.append((list(args), dict(env)))
@@ -168,7 +168,8 @@ def write_profile(profile: Path, signed_in: bool, auto_start: bool = True) -> No
     database = profile / SESSION_COOKIE_DB
     database.parent.mkdir(parents=True)
     connection = sqlite3.connect(database)
-    connection.execute("CREATE TABLE cookies (host_key TEXT, name TEXT)")
+    connection.execute("CREATE TABLE IF NOT EXISTS cookies (host_key TEXT, name TEXT)")
+    connection.execute("DELETE FROM cookies")
     if signed_in:
         connection.execute("INSERT INTO cookies VALUES ('.chatgpt.com', "
                            "'__Secure-next-auth.session-token')")
@@ -179,12 +180,16 @@ def write_profile(profile: Path, signed_in: bool, auto_start: bool = True) -> No
 
 
 @pytest.fixture
-def host(tmp_path):
+def host(tmp_path, monkeypatch):
+    monkeypatch.setattr(bridge_module, "desktop_profiles_supported", lambda: True)
     home = tmp_path / "home"
     home.mkdir()
     runner = FakeRunner()
+    mount_fs_type = bridge_module.mount_fs_type
+    monkeypatch.setattr(bridge_module, "mount_fs_type",
+                        lambda path: "tmpfs" if Path(path).is_relative_to(home / "run") else mount_fs_type(path))
     env = {"HOME": str(home), "PATH": "/usr/bin", "PZ_CHATGPT_WEB_SETTLE_SECONDS": "0",
-           "PZ_CHATGPT_WEB_POLL_SECONDS": "0"}
+           "PZ_CHATGPT_WEB_POLL_SECONDS": "0", "XDG_RUNTIME_DIR": str(home / "run")}
     bridge = Bridge(env=env, runner=runner)
     bridge.opt_in(ACKS)
     return bridge, runner, home
@@ -483,12 +488,32 @@ def test_desktop_refuses_when_route_is_inactive(host, monkeypatch):
     bridge, runner, _ = host
     configure(bridge, runner, route_active=False)
     runner.unit_active = True
+    monkeypatch.setattr(bridge, "executable", lambda _: "/usr/bin/codex-desktop")
 
     with pytest.raises(BridgeError) as error:
         bridge.desktop()
 
     assert error.value.code == "route-inactive"
     assert runner.spawned == [] and runner.notifications == []
+
+
+def test_official_desktop_uses_only_dedicated_web_storage(host, monkeypatch):
+    bridge, runner, home = ready_host(host, monkeypatch)
+    monkeypatch.setattr(bridge, "official_desktop", lambda: "/usr/bin/chatgpt")
+    bridge.env["CODEX_ELECTRON_USER_DATA_PATH"] = str(home / "existing-session")
+    bridge.env["OPENAI_BASE_URL"] = "http://127.0.0.1:4000"
+
+    assert "codex-desktop" not in bridge.plan("desktop")["preflight"]["blocked"]
+    bridge.desktop()
+
+    args, env = runner.spawned[0]
+    base = bridge.paths.root / "desktop"
+    assert args == ["/usr/bin/chatgpt", f"--user-data-dir={base / 'electron'}"]
+    assert env["CODEX_HOME"] == str(bridge.paths.codex_home)
+    assert env["CODEX_ELECTRON_USER_DATA_PATH"] == str(base / "electron")
+    assert env["XDG_CONFIG_HOME"] == str(base / "config")
+    assert env["XDG_STATE_HOME"] == str(base / "state")
+    assert "OPENAI_BASE_URL" not in env
 
 
 def test_profile_policy_tolerates_desktop_housekeeping_but_not_contract_breaks(host, monkeypatch):
@@ -953,7 +978,7 @@ def test_tools_gate_refuses_while_launcher_stays_browser_only(host):
     bridge.clock = lambda: base
     bridge.record_eligibility("pro", "yes", "use", "yes")
     bridge._secret_store = FakeVault()
-    bridge.key_store("runtime-key-material", 30)
+    bridge.key_store("sk-test-runtime-key-material", 30)
     configure(bridge, runner, route_active=False)  # upstream mode: browser-only
 
     with pytest.raises(BridgeError) as error:
@@ -968,15 +993,15 @@ def test_runtime_key_never_lands_in_state_or_errors(host):
     vault = FakeVault()
     bridge._secret_store = vault
 
-    status = bridge.key_store("super-segredo-42", 30)
+    status = bridge.key_store("sk-test-super-segredo-42", 30)
 
     assert status["state"] == "stored" and status["store"] == "os-secret-store"
     reference = bridge.load_state()["runtimeKey"]["ref"]
     assert reference.startswith("secret-service:")
-    assert vault.items[reference] == "super-segredo-42"
+    assert vault.items[reference] == "sk-test-super-segredo-42"
     raw = bridge.paths.state.read_text()
-    assert "super-segredo-42" not in raw
-    assert "super-segredo-42" not in json.dumps(status)
+    assert "sk-test-super-segredo-42" not in raw
+    assert "sk-test-super-segredo-42" not in json.dumps(status)
 
     with pytest.raises(BridgeError) as empty:
         bridge.key_store("   ", 30)
@@ -984,6 +1009,11 @@ def test_runtime_key_never_lands_in_state_or_errors(host):
     with pytest.raises(BridgeError) as out_of_range:
         bridge.key_store("x", 0)
     assert out_of_range.value.code == "rotation-range"
+    with pytest.raises(BridgeError) as malformed:
+        bridge.key_store("sk-test-\x1b[201~clipboard", 30)
+    assert malformed.value.code == "runtime-key-format"
+    assert "clipboard" not in str(malformed.value)
+    assert bridge.load_state()["runtimeKey"]["ref"] == reference
 
 
 # ---- shortcuts, the two Desktop modes and consented history ----------------
@@ -1004,6 +1034,7 @@ def ready_host(host, monkeypatch, mode: str = "browser-only"):
     config.write_text(json.dumps({**json.loads(config.read_text()), "mode": mode}))
     runner.unit_active = True
     runner.port_busy = True
+    write_profile(bridge.paths.launcher_data, signed_in=True, auto_start=False)
     (bridge.paths.codex_home / "auth.json").write_text("{}")
     monkeypatch.setattr(bridge_module.shutil, "which",
                         lambda name, path=None: f"/usr/bin/{name}")
@@ -1013,7 +1044,7 @@ def ready_host(host, monkeypatch, mode: str = "browser-only"):
 def tools_gate_met(bridge: Bridge) -> None:
     bridge.record_eligibility("business", "yes", "use", "yes")
     bridge._secret_store = FakeVault()
-    bridge.key_store("runtime-key-material", 30)
+    bridge.key_store("sk-test-runtime-key-material", 30)
 
 
 def test_desktop_guidance_uses_the_labels_the_selector_really_shows(host, monkeypatch):
@@ -1131,6 +1162,84 @@ def test_shortcuts_land_in_menu_and_localised_desktop_on_a_stable_path(host, mon
     assert not bridge.paths.open_wrapper.exists() and native.exists()
 
 
+def test_outdated_manager_snapshot_is_reported_and_refreshed_only_from_its_source(
+        host, monkeypatch):
+    # Menu and login entries run a private copy of the manager. A copy taken
+    # before a fix (e.g. tmpfs runtime key) must not keep reading as installed.
+    bridge, runner, home = installed_shortcuts(host, monkeypatch)
+    bridge.shortcuts_install()
+    source = Path(bridge_module.__file__).resolve()
+    record = json.loads(bridge.paths.manager_source.read_text())
+    assert record["source"] == str(source)
+    assert record["sha256"] == bridge_module.sha256_bytes(source.read_bytes())
+    status = bridge.shortcuts_status()
+    assert status["state"] == "installed" and status["manager"]["current"] is True
+
+    bridge.paths.manager_script.write_text("# older manager revision\n")
+    status = bridge.shortcuts_status()
+    assert status["state"] == "stale"
+    assert status["manager"] == {**status["manager"], "current": False, "refresh": "automatic"}
+    assert bridge.restore_shortcuts() is False  # refreshed, not reinstalled over
+
+    assert bridge.repair()["managerRefreshed"] is True
+    assert bridge.paths.manager_script.read_bytes() == source.read_bytes()
+    assert bridge.shortcuts_status()["state"] == "installed"
+    assert bridge.refresh_managed_entrypoint() is False  # already current
+
+    # A copy installed by another checkout or package may be newer: report it,
+    # never overwrite it implicitly.
+    bridge.paths.manager_script.write_text("# copy from another source\n")
+    bridge.paths.manager_source.write_text(json.dumps({"source": "/usr/lib/phasezero/x.py"}))
+    status = bridge.shortcuts_status()
+    assert status["state"] == "stale"
+    assert status["manager"]["refresh"] == "pz ai chatgpt-web shortcuts install"
+    assert bridge.refresh_managed_entrypoint() is False
+    assert bridge.paths.manager_script.read_text() == "# copy from another source\n"
+    assert bridge.shortcuts_install()["state"] == "installed"  # explicit takeover
+
+
+def test_setup_refreshes_an_outdated_login_manager(host, monkeypatch):
+    bridge, runner, home = ready_host(host, monkeypatch)
+    bridge.package_state = lambda: {"state": "verified", "path": "x", "sha256": "x",
+                                    "unpacked": "verified"}
+    bridge.autostart_enable(True)
+    assert bridge.autostart_status()["state"] == "enabled"
+    bridge.paths.manager_secret_store.write_text("# older helper\n")
+    assert bridge.autostart_status()["state"] == "stale"
+    with pytest.raises(BridgeError) as refused:
+        bridge.autostart_run()  # a foreign/outdated status never starts the session
+    assert refused.value.code == "autostart-off"
+
+    assert bridge.refresh_managed_entrypoint() is True
+    assert bridge.autostart_status()["state"] == "enabled"
+
+
+def test_state_schema_fences_older_managers_and_refuses_newer_states(host):
+    # v1.22.16 accepts only schema 1; writing 2 makes it fail closed instead of
+    # updating to an unaudited runtime or persisting the tunnel key.
+    bridge, runner, home = host
+    state = json.loads(bridge.paths.state.read_text())
+    assert state["schemaVersion"] == bridge_module.SCHEMA_VERSION == 2
+
+    bridge.paths.state.write_text(json.dumps({**state, "schemaVersion": 1}))
+    assert bridge.load_state()["optIn"]  # an older state still reads
+    bridge.save_state(bridge.load_state())
+    assert json.loads(bridge.paths.state.read_text())["schemaVersion"] == 2
+
+    written = json.dumps({**state, "schemaVersion": 3})
+    bridge.paths.state.write_text(written)
+    with pytest.raises(BridgeError) as newer:
+        bridge.tools_enable()
+    assert newer.value.code == "state-newer" and "versão mais nova" in str(newer.value)
+    assert bridge.paths.state.read_text() == written  # nothing rewritten
+
+    for value in (True, "2", None):
+        bridge.paths.state.write_text(json.dumps({**state, "schemaVersion": value}))
+        with pytest.raises(BridgeError) as unknown:
+            bridge.load_state()
+        assert unknown.value.code == "state-corrupt"
+
+
 def test_shortcuts_can_skip_the_desktop_copy_and_leave_on_opt_out(host, monkeypatch):
     bridge, runner, home = installed_shortcuts(host, monkeypatch)
 
@@ -1167,6 +1276,7 @@ def test_open_wrapper_fails_visibly_and_passes_the_mode_through(host, monkeypatc
 
 def test_shortcut_starts_a_stopped_bridge_before_opening_the_window(host, monkeypatch):
     bridge, runner, _ = installed_shortcuts(host, monkeypatch)
+    bridge.tools_disable()  # Explicit browser-only preference.
     bridge.shortcuts_install()
     runner.unit_active = False
     waits: list[float] = []
@@ -1334,7 +1444,7 @@ def test_tools_steps_explain_an_ineligible_plan_and_the_single_next_step(host, m
     title, body, critical = runner.notifications[-1]
     assert "com ferramentas" in title and critical is True
     assert "Plus" in body and "permissão MCP" in body
-    assert "ChatGPT Web no Codex" in body  # the browser-only shortcut still works
+    assert "Próximo passo" in body
     assert runner.spawned == []
 
 
@@ -1470,7 +1580,7 @@ def test_tools_steps_walk_to_enable_tunnel_and_connector(host, monkeypatch):
     assert "tunnel key store" in bridge.tools_steps()["next"]["action"]
 
     bridge._secret_store = FakeVault()
-    bridge.key_store("runtime-key-material", 30)
+    bridge.key_store("sk-test-runtime-key-material", 30)
     runtime = next(item for item in bridge.tools_steps()["steps"] if item["id"] == "full-runtime")
     assert runtime["ok"] is True
     step = bridge.tools_steps()["next"]
@@ -1496,7 +1606,7 @@ def test_tools_steps_walk_to_enable_tunnel_and_connector(host, monkeypatch):
     runner.connector = FakeRunner().connector
     done = bridge.tools_steps()
     assert done["ready"] is True and done["next"] is None
-    assert "runtime-key-material" not in json.dumps(done)
+    assert "sk-test-runtime-key-material" not in json.dumps(done)
 
 
 def test_tools_check_trusts_tunnel_health_over_upstream_doctor(host, monkeypatch):
@@ -1514,7 +1624,7 @@ def test_tools_check_trusts_tunnel_health_over_upstream_doctor(host, monkeypatch
     assert bridge.tools_check()["ready"] is True
 
     runner.tunnel = False
-    assert "túnel não respondeu pronto" in bridge.tools_check()["blockers"]
+    assert any("túnel indisponível" in item for item in bridge.tools_check()["blockers"])
     runner.tunnel = True
     runner.connector = {"ok": False, "detail": "launcher sem sessão ChatGPT"}
     assert any("conector" in item for item in bridge.tools_check()["blockers"])
@@ -1528,20 +1638,25 @@ def test_tools_enable_switches_to_full_and_rolls_back_on_failure(host, monkeypat
     bridge, runner, home = ready_host(host, monkeypatch)
     tools_gate_met(bridge)
     bridge.paths.runtime = home / "run" / "pz-chatgpt-web"
-    (bridge.paths.launcher_data / bridge_module.SESSION_COOKIE_DB).parent.mkdir(parents=True)
+    (bridge.paths.launcher_data / bridge_module.SESSION_COOKIE_DB).parent.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(bridge, "session_present", lambda profile: True)
     monkeypatch.setattr(bridge, "restart_launcher", lambda: None)
     config = bridge.paths.core_home / "config.json"
     browser_only = config.read_text()
+    _, primary, recovery = bridge._integration_files()
+    primary.parent.mkdir(exist_ok=True)
+    primary.write_text('{"mode": "browser-only"}')
     tunnel = "tunnel_" + "c" * 32
     seen: list[list[str]] = []
 
     def reconfigure(args):
         seen.append(args)
         staged = Path(args[args.index("--runtime-key-file") + 1])
-        assert staged.read_text() == "runtime-key-material"
+        assert staged.read_text() == "sk-test-runtime-key-material"
         config.write_text(json.dumps({**json.loads(browser_only), "mode": "full",
                                       "tunnel": {"tunnelId": tunnel}}))
+        primary.write_text('{"mode": "full"}')
+        recovery.write_text('{"mode": "full"}')
         return 0, "Setup complete: full", ""
 
     monkeypatch.setattr(bridge, "_reconfigure_upstream", reconfigure)
@@ -1550,19 +1665,61 @@ def test_tools_enable_switches_to_full_and_rolls_back_on_failure(host, monkeypat
     assert error.value.code == "usage"
 
     result = bridge.tools_enable(tunnel)
-    assert result["enabled"] and result["changed"] and result["sandbox"] == "read-only"
+    assert result["enabled"] and result["changed"] and result["sandbox"]["sandbox"] == "read-only"
     assert seen[0][:3] == ["--full", "--tunnel-id", tunnel]
     assert not (bridge.paths.runtime / "runtime-key").exists()  # wiped after setup
     assert bridge.load_state()["tunnelId"] == tunnel
     assert bridge.tools_enable()["changed"] is False  # idempotent, tunnel remembered
 
     config.write_text(browser_only)
+    primary.write_text('{"mode": "browser-only"}')
+    recovery.unlink()
     runner.connector = {"ok": False, "detail": "nenhum conector ChatGPT ligado a este túnel"}
     with pytest.raises(BridgeError) as error:
         bridge.tools_enable()
     assert error.value.code == "tools-enable-failed" and "modo Web restaurado" in str(error.value)
     assert json.loads(config.read_text())["mode"] == "browser-only"
+    assert primary.read_text() == '{"mode": "browser-only"}'
+    assert not recovery.exists()
     assert not (bridge.paths.runtime / "runtime-key").exists()
+
+
+def test_upstream_full_setup_mounts_secrets_in_ram_and_refuses_existing_disk_copy(host, monkeypatch):
+    bridge, runner, _ = ready_host(host, monkeypatch)
+    secrets = bridge.paths.core_home / "secrets"
+    bridge.upstream_cli(["setup", "--full"])
+    assert f"BindPaths={bridge.paths.runtime / 'secrets'}:{secrets}" in runner.calls[-1]
+    assert not list(secrets.iterdir())
+
+    (secrets / "tunnel-runtime-automatic.key").write_text("dummy")
+    with pytest.raises(BridgeError) as error:
+        bridge.upstream_cli(["setup", "--full"])
+    assert error.value.code == "runtime-key-on-disk"
+    assert (secrets / "tunnel-runtime-automatic.key").read_text() == "dummy"
+
+
+def test_tools_enable_waits_for_connector_while_tunnel_is_ready(host, monkeypatch):
+    bridge, _, _ = ready_host(host, monkeypatch)
+    tools_gate_met(bridge)
+    tunnel = "tunnel_" + "d" * 32
+    calls = []
+
+    def reconfigure(args):
+        assert args[-2:] == ["--connector-name-suffix", "Web Full Deck"]
+        path = bridge.paths.core_home / "config.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "mode": "full",
+                                    "tunnel": {"tunnelId": tunnel}}))
+        return 0, "", ""
+
+    def connector(*_):
+        calls.append(bridge.tunnel_ready())
+        return {"ok": len(calls) > 1}
+
+    monkeypatch.setattr(bridge, "_reconfigure_upstream", reconfigure)
+    monkeypatch.setattr(bridge, "connector_status", connector)
+    assert bridge.tools_enable(tunnel, connector_wait=1,
+                               connector_name_suffix="Web Full Deck")["enabled"]
+    assert len(calls) >= 2 and all(calls)
 
 
 def test_setup_keeps_an_enabled_tools_mode(host, monkeypatch):
@@ -1700,7 +1857,9 @@ def test_update_downloads_verifies_and_switches_pin(host, monkeypatch):
     name = serve_release(runner, "9.0.0", payload)
     runner.download_bytes = payload
     try:
-        assert bridge.update_check() == {"current": PINNED, "latest": "9.0.0", "available": True}
+        check = bridge.update_check()
+        assert (check["current"], check["latest"], check["available"]) == (PINNED, "9.0.0", True)
+        assert check["package"]["url"].endswith(f"/v9.0.0/{name}")
         result = bridge.update()
         assert result["update"] == "applied" and result["to"] == "9.0.0"
         assert runner.downloads[-1].endswith(f"/v9.0.0/{name}")
@@ -1735,6 +1894,154 @@ def test_update_rolls_back_pin_when_download_fails(host, monkeypatch):
         bridge.update()
     assert not bridge.paths.pin_file.exists() and bridge_module.PIN["version"] == PINNED
     assert bridge.paths.packages.name == PINNED
+
+
+def test_manual_download_import_and_update_verify_before_changing_the_pin(host, monkeypatch, tmp_path):
+    bridge, runner, _ = host
+    clean_preflight(monkeypatch, bridge)
+    payload = elf_payload()
+    asset = pin_payload(bridge, payload)
+    monkeypatch.setattr(bridge_module, "MANUAL_DOWNLOAD_BYTES", len(payload) - 1)
+    with pytest.raises(BridgeError) as error:
+        bridge.fetch()
+    assert error.value.code == "manual-download"
+    assert runner.downloads == []
+
+    source = tmp_path / "download.AppImage"
+    source.write_bytes(b"x" * len(payload))
+    with pytest.raises(BridgeError) as error:
+        bridge.import_package(source)
+    assert error.value.code == "hash-mismatch"
+    assert not bridge.paths.package(asset).exists()
+    source.write_bytes(payload)
+    assert bridge.import_package(source)["imported"] is True
+    assert bridge.import_package(source)["imported"] is False
+    assert bridge.paths.package(asset).stat().st_mode & 0o777 == 0o400
+    assert bridge.fetch()["downloaded"] is False
+
+    monkeypatch.undo()
+    clean_preflight(monkeypatch, bridge)
+    bridge.asset = Bridge.asset.__get__(bridge)
+    monkeypatch.setattr(bridge_module, "MANUAL_DOWNLOAD_BYTES", len(payload) - 1)
+    serve_release(runner, "9.0.0", payload)
+    with pytest.raises(BridgeError) as error:
+        bridge.update()
+    assert error.value.code == "manual-download"
+    assert "update --package" in str(error.value) and not bridge.paths.pin_file.exists()
+    source.write_bytes(b"x" * len(payload))
+    with pytest.raises(BridgeError) as error:
+        bridge.update(package=source)
+    assert error.value.code == "hash-mismatch" and not bridge.paths.pin_file.exists()
+    source.write_bytes(payload)
+    try:
+        assert bridge.update(package=source)["update"] == "applied"
+        assert bridge.package_state()["unpacked"] == "verified"
+        assert runner.downloads == []
+    finally:
+        bridge.paths.pin_file.unlink(missing_ok=True)
+        bridge_module.load_pin(bridge.paths.pin_root)
+
+
+def test_preflight_checks_only_the_requested_surface(host, monkeypatch):
+    bridge, _, _ = host
+    clean_preflight(monkeypatch, bridge)
+    monkeypatch.setattr(bridge, "executable", lambda name: "/usr/bin/codex" if name == "codex" else None)
+    assert "codex-desktop" not in bridge.preflight("cli")["blocked"]
+    assert "codex-desktop" in bridge.preflight("desktop")["blocked"]
+    assert bridge.plan("cli")["defaultMode"] == "full"
+    with pytest.raises(BridgeError) as error:
+        bridge.setup(target="desktop")
+    assert error.value.code == "desktop-missing"
+
+
+def test_fetch_reuses_download_only_after_hash_verification(host, monkeypatch):
+    bridge, runner, home = host
+    clean_preflight(monkeypatch, bridge)
+    asset = pin_payload(bridge, PAYLOAD)
+    monkeypatch.setattr(bridge_module, "MANUAL_DOWNLOAD_BYTES", len(PAYLOAD) - 1)
+    downloads = home / "Downloads"
+    downloads.mkdir()
+    source = downloads / asset["name"]
+    source.write_bytes(b"x" * len(PAYLOAD))
+    with pytest.raises(BridgeError) as error:
+        bridge.fetch()
+    assert error.value.code == "hash-mismatch"
+    assert not bridge.paths.package(asset).exists()
+
+    source.write_bytes(PAYLOAD)
+    assert bridge.fetch()["imported"]
+    assert not bridge.fetch()["downloaded"]
+    assert runner.downloads == []
+    assert source.read_bytes() == PAYLOAD
+
+
+def test_guided_setup_reports_full_pending_instead_of_falling_back(host, monkeypatch):
+    bridge, runner, _ = ready_host(host, monkeypatch)
+    runner.launchers = [{"pid": 99, "managed": True}]
+    bridge.paths.descriptor.parent.mkdir(parents=True)
+    bridge.paths.descriptor.write_text(json.dumps({"pid": 99}))
+    bridge.package_state = lambda: {"state": "verified", "path": "x", "sha256": "x",
+                                    "unpacked": "verified"}
+    result = bridge.setup(login_wait=0, mode="full")
+    assert result["webReady"] and result["ready"] is False
+    assert result["blocker"]["code"] == "tools-not-ready"
+    assert bridge.default_desktop_mode() == "tools"
+    assert not runner.spawned
+    result = bridge.setup(login_wait=0, mode="browser-only")
+    assert result["ready"]
+    assert bridge.default_desktop_mode() == "web"
+
+
+def test_summary_reports_a_present_package_without_hashing_it(host, monkeypatch):
+    bridge, _, _ = host
+    asset = pin_payload(bridge, PAYLOAD)
+    package = bridge.paths.package(asset)
+    package.parent.mkdir(parents=True)
+    package.write_bytes(PAYLOAD)
+
+    def unexpected_hash(_):
+        pytest.fail("summary must not hash the AppImage or extracted files")
+
+    monkeypatch.setattr(bridge_module, "sha256_file", unexpected_hash)
+    result = bridge.status(summary=True)
+    assert result["package"]["state"] == "present-unchecked"
+    assert result["integrityChecked"] is False
+
+
+def test_full_probe_requires_consent_and_an_observed_read(host, monkeypatch):
+    bridge, runner, _ = ready_host(host, monkeypatch, mode="full")
+    tools_gate_met(bridge)
+    state = bridge.load_state()
+    state["tunnelId"] = "tunnel_" + "f" * 32
+    bridge.save_state(state)
+    assert bridge.default_desktop_mode() == "tools"
+    with pytest.raises(BridgeError) as error:
+        bridge.tools_test(False)
+    assert error.value.code == "turn-consent-required"
+    assert not (bridge.paths.root / "smoke").exists()
+
+    observe = False
+    original_run = runner.run
+
+    def codex_run(args, **kwargs):
+        if args[0] != "/usr/bin/codex":
+            return original_run(args, **kwargs)
+        scratch = Path(args[args.index("-C") + 1])
+        probe = scratch / "phasezero-probe.txt"
+        nonce = probe.read_text().strip()
+        assert nonce not in args[-1]
+        assert "--json" in args and args[args.index("--ask-for-approval") + 1] == "on-request"
+        Path(args[args.index("-o") + 1]).write_text(nonce)
+        event = {"type": "item.completed", "item": {"type": "command_execution", "exit_code": 0,
+                 "command": f"cat {probe.name}", "aggregated_output": nonce}}
+        return 0, json.dumps(event) if observe else "", ""
+
+    monkeypatch.setattr(runner, "run", codex_run)
+    assert bridge.tools_test(True)["ok"] is False
+    observe = True
+    assert bridge.tools_test(True)["ok"] is True
+    assert bridge.last_tool_test(bridge.load_state())["toolObserved"] is True
+    assert not list((bridge.paths.root / "smoke").glob("tool-test-*"))
 
 
 def prepare_stale_runtime(bridge, monkeypatch):
@@ -1815,6 +2122,11 @@ def test_launch_migrates_before_new_launcher_can_upgrade_the_same_journals(host,
     bridge, runner, _ = host
     target = prepare_stale_runtime(bridge, monkeypatch)
     clean_preflight(monkeypatch, bridge)
+    tools_gate_met(bridge)
+    config = bridge.paths.core_home / "config.json"
+    runtime_key = bridge.paths.core_home / "secrets/tunnel-runtime-automatic.key"
+    config.write_text(json.dumps({**bridge.upstream_config(),
+                                  "tunnel": {"runtimeKeyFile": str(runtime_key)}}))
     (bridge.paths.app / bridge_module.LAUNCHER_BINARY).parent.mkdir(parents=True, exist_ok=True)
     (bridge.paths.app / bridge_module.LAUNCHER_BINARY).write_text("fixture")
     bridge.seed_codex_home()
@@ -1827,6 +2139,8 @@ def test_launch_migrates_before_new_launcher_can_upgrade_the_same_journals(host,
         if args[0] == "systemd-run" and "--wait" not in args:
             assert bridge.upstream_config()["releaseVersion"] == PINNED
             assert not bridge.runtime_migration_needed()
+            assert not runtime_key.exists()
+            assert (bridge.paths.runtime / "secrets" / runtime_key.name).read_text() == "sk-test-runtime-key-material"
             runner.unit_active = True
         return original_run(args, **kwargs)
     monkeypatch.setattr(runner, "run", run)
@@ -2011,11 +2325,11 @@ def test_setup_never_reports_ready_when_route_stayed_inactive(host):
     assert bridge.load_state()["updatePending"]["to"] == PINNED
 
 
-def test_fresh_conversation_per_turn_is_forced_once_with_a_backup(host):
+def test_fresh_conversation_workaround_only_applies_to_unset_automatic_6_1_17(host):
     bridge, runner, _ = host
     configure(bridge, runner, route_active=True)
     config = bridge.paths.core_home / "config.json"
-    config.write_text(json.dumps({"mode": "full", "experimentalFreshConversationPerTurn": False}))
+    config.write_text(json.dumps({"mode": "full", "releaseVersion": "6.1.17"}))
     original = config.read_bytes()
 
     assert bridge.ensure_fresh_conversation_per_turn() is True
@@ -2023,3 +2337,71 @@ def test_fresh_conversation_per_turn_is_forced_once_with_a_backup(host):
     backups = list(bridge.paths.journal.glob("core-config-pre-fresh-*.json"))
     assert [item.read_bytes() for item in backups] == [original]
     assert bridge.ensure_fresh_conversation_per_turn() is False
+
+    for settings in (
+        {"releaseVersion": "6.1.14"},
+        {"releaseVersion": "6.2.0"},
+        {"releaseVersion": "6.1.17", "browserInteractionMode": "manual"},
+        {"releaseVersion": "6.1.17", "experimentalFreshConversationPerTurn": False},
+        {"releaseVersion": "6.1.17", "browserInteractionMode": "manual",
+         "experimentalFreshConversationPerTurn": False},
+    ):
+        config.write_text(json.dumps({"mode": "full", **settings}))
+        before = config.read_bytes()
+        assert not bridge.ensure_fresh_conversation_per_turn()
+        assert config.read_bytes() == before
+    config.write_text(json.dumps({"mode": "full", "browserInteractionMode": "manual",
+                                  "experimentalFreshConversationPerTurn": True}))
+    before = config.read_bytes()
+    with pytest.raises(BridgeError) as error:
+        bridge.ensure_fresh_conversation_per_turn()
+    assert error.value.code == "fresh-conversation-conflict"
+    assert config.read_bytes() == before
+
+
+def test_composer_compat_unit_is_bound_to_the_launcher(host):
+    bridge, runner, _ = host
+    runner.unit_active = False
+    assert bridge.ensure_dom_compat() == "inactive"
+    assert not [call for call in runner.calls if call[0] == "systemd-run"]
+
+    original = runner.run
+    def run(args, **kwargs):
+        if args[:3] == ["systemctl", "--user", "is-active"]:
+            runner.calls.append(list(args))
+            launcher = args[3] == bridge.paths.unit_name
+            return (0, "active\n", "") if launcher else (3, "inactive\n", "")
+        return original(args, **kwargs)
+    runner.run = run
+    assert bridge.ensure_dom_compat() == "started"
+    call = next(call for call in runner.calls if call[0] == "systemd-run")
+    assert f"--unit={bridge.paths.compat_unit_name}" in call
+    assert f"BindsTo={bridge.paths.unit_name}" in call
+    assert call[-3:-1] == ["dom-compat", "--devtools-file"]
+    assert call[-1] == str(bridge.paths.launcher_data / "DevToolsActivePort")
+
+
+def test_composer_compat_pass_targets_only_chatgpt_pages(tmp_path, monkeypatch):
+    devtools = tmp_path / "DevToolsActivePort"
+    devtools.write_text("9222\n/devtools/browser/x\n")
+    pages = [{"type": "page", "url": "https://chatgpt.com/", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/a"},
+             {"type": "page", "url": "file:///app/index.html", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/b"},
+             {"type": "iframe", "url": "https://chatgpt.com/x", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/c"},
+             {"type": "page", "url": "https://chatgpt.com/c/1", "webSocketDebuggerUrl": "ws://127.0.0.1:9222/d"}]
+
+    class Response:
+        def __enter__(self): return self
+        def __exit__(self, *exc): return False
+        def read(self): return json.dumps(pages).encode()
+    monkeypatch.setattr(bridge_module.urllib.request, "urlopen", lambda url, timeout: Response())
+    seen = []
+    def evaluate(target, script, timeout):
+        seen.append(target)
+        if target.endswith("/d"):
+            raise ValueError("DevTools fechou a conexão")
+        assert "data-chatgpt-composer" in script
+        return 1
+    monkeypatch.setattr(bridge_module, "cdp_evaluate", evaluate)
+
+    assert bridge_module.dom_compat_pass(devtools) == 1
+    assert seen == ["ws://127.0.0.1:9222/a", "ws://127.0.0.1:9222/d"]

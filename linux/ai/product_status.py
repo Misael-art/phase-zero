@@ -19,6 +19,7 @@ _MANAGERS = {
     "claude-desktop": ("desktop", "phasezero-ai-desktop"),
     "codex-desktop": ("desktop", "phasezero-ai-desktop"),
     "qwen-code-desktop": ("desktop", "phasezero-ai-desktop"),
+    "antigravity": ("antigravity", "phasezero-ai-desktop"),
 }
 
 
@@ -45,8 +46,9 @@ def _read_manager_status(kind: str) -> dict[str, Any] | None:
         "memory": ROOT / "linux/ai/setup-memory.sh",
         "usagebar": ROOT / "linux/ai/setup-usagebar.sh",
         "desktop": ROOT / "linux/ai/desktop-apps.sh",
+        "antigravity": ROOT / "linux/ai/desktop-apps.sh",
     }
-    action = "status"
+    action = "status-antigravity" if kind == "antigravity" else "status"
     try:
         completed = subprocess.run(
             ["bash", str(scripts[kind]), action],
@@ -138,6 +140,22 @@ def _is_executable_file(value: Any) -> bool:
 def normalize_payload(app_id: str, payload: dict[str, Any]) -> dict[str, Any]:
     """Project a manager's aggregate response onto one product's evidence."""
     kind, manager = _MANAGERS[app_id]
+    if kind == "antigravity":
+        managed = payload.get("installed") is True
+        external = not managed and bool(payload.get("externalInstall"))
+        installation = "present" if managed or external else "absent" if payload.get("installed") is False else "unknown"
+        memory = payload.get("memory") if isinstance(payload.get("memory"), dict) else {}
+        memory_ready = memory.get("mcpConfigured") is True and memory.get("hooksConfigured") is True
+        launcher = payload.get("launcher") is True
+        configuration = "ready" if memory_ready and (launcher or external) else "needed"
+        return {
+            **_base(manager, installation=installation,
+                    origin="phasezero" if managed else "external" if external else "unknown",
+                    configuration=configuration if installation == "present" else "unknown",
+                    version=payload.get("version"), launchable=managed and launcher and memory_ready),
+            "launcher": launcher, "memory": memory, "package": payload.get("package"),
+        }
+
     if kind == "memory":
         installed = payload.get("installed")
         installation = "present" if installed is True else "absent" if installed is False else "unknown"
@@ -216,10 +234,12 @@ def normalize_payload(app_id: str, payload: dict[str, Any]) -> dict[str, Any]:
         configuration = "unknown"
         launchable = False
 
-    # The desktop manager only inventories its own Claude/Qwen directories.
-    # A negative managed-path check cannot prove absence of external installs.
+    # The desktop manager inventories its own Claude/Qwen directories and,
+    # since it refuses to stack a second copy, reports a foreign install.
     installation = "present" if installed is True else "unknown"
     origin = "phasezero" if installed is True else "unknown"
+    if installed is not True and record.get("externalInstall"):
+        installation, origin = "present", "external"
     return _base(
         manager,
         installation=installation,

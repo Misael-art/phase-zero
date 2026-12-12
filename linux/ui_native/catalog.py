@@ -156,8 +156,12 @@ def _p(
     required: bool = True,
     choices: tuple[str, ...] = (),
     placeholder: str = "",
+    help: str = "",
+    default: str = "",
+    confirm: bool = False,
+    min_length: int = 0,
 ) -> ActionParameter:
-    return ActionParameter(name, label, kind, required, choices, placeholder)
+    return ActionParameter(name, label, kind, required, choices, placeholder, help, default, confirm, min_length)
 
 
 # LUX-001: high-risk actions whose preview only reads state must say, in the
@@ -212,10 +216,26 @@ def _memory_actions() -> list[ActionSpec]:
          ("github", "--repository", "{repository}"), (_p("repository", "Repositório GitHub", placeholder="usuario/memoria-privada"),), True),
         ("github-login", "Entrar no GitHub", "Abre autenticação oficial em terminal privado; códigos e tokens ficam fora do painel.",
          ("github-login",), (), True),
+        ("practices-setup", "Criar minha assinatura de práticas", "Aprova as regras de trabalho que Claude Code, Codex, OpenCode e os outros agentes seguem em todos os seus computadores.",
+         ("practices-setup", "--passphrase-stdin"),
+         (_p("passphrase", "Senha nova da assinatura", "secret", confirm=True, min_length=12,
+             placeholder="invente agora · 12 ou mais caracteres",
+             help="Não é a senha do GitHub nem de nenhum site: é uma senha nova, só desta assinatura. "
+                  "Uma frase fácil de lembrar serve (ex.: três palavras e um número). Guarde no seu "
+                  "gerenciador de senhas: ela será pedida quando você aprovar uma versão nova das práticas."),), True),
+        ("practices-trust", "Usar práticas de outro computador", "Este computador passa a seguir as práticas aprovadas no seu computador principal. Não pede senha.",
+         ("practices-setup", "--reader", "--path", "{path}"),
+         (_p("path", "Arquivo practices-curator.asc", "file", required=False,
+             help="Deixe vazio se este computador já está conectado ao mesmo repositório GitHub da memória: a chave vem de lá. "
+                  "Senão, no computador principal copie ~/.config/phasezero/ai-memory/practices-curator.asc "
+                  "(por pendrive ou e-mail para você mesmo) e selecione aqui."),), True),
         ("github-open-backups", "Backups no GitHub", "Abre lista de snapshots privados para download manual e recuperação verificada.",
          ("github-open-backups",), (), False),
         ("github-create", "Criar repositório privado", "Cria destino dedicado privado e vincula conjunto de memória.",
-         ("github", "--repository", "{repository}", "--create"), (_p("repository", "Novo repositório GitHub", placeholder="usuario/memoria-privada"),), True),
+         ("github", "--repository", "{repository}", "--create"),
+         (_p("repository", "Novo repositório GitHub", placeholder="usuario/phasezero-memoria",
+             help="Formato: seu-usuario/nome. O nome sugerido já vem preenchido; pode manter. "
+                  "O repositório é privado e o conteúdo vai cifrado: só você consegue ler."),), True),
         ("github-remove", "Desvincular GitHub", "Preserva repositório e backups remotos; interrompe sincronização deste host.",
          ("github-remove",), (), True),
         ("settings", "Frequência e retenção", "Define frequência de conhecimento, backup completo e quantidade de snapshots por host.",
@@ -233,25 +253,68 @@ def _memory_actions() -> list[ActionSpec]:
          ("restore", "--path", "{path}", "--confirm", "RESTORE", "--expected-sha256", "{expectedSha256}"), (_p("path", "Backup automático criptografado", "file"),), True),
         ("key-export", "Guardar chave de recuperação", "Exporta chave protegida por senha para cadastrar outro host ou recuperar cofre.",
          ("key-export", "--path", "{path}", "--passphrase-stdin"),
-         (_p("path", "Novo arquivo de recuperação (.gpg)", "save-file"), _p("passphrase", "Senha de recuperação", "secret", placeholder="mínimo 12 caracteres")), True),
+         (_p("path", "Novo arquivo de recuperação (.gpg)", "save-file",
+             help="Salve fora deste computador: um pendrive, ou a pasta sincronizada do seu gerenciador de senhas. "
+                  "Se este computador quebrar ou for formatado, esse arquivo reabre a memória."),
+          _p("passphrase", "Senha de recuperação", "secret", placeholder="mínimo 12 caracteres", confirm=True, min_length=12,
+             help="Senha nova, inventada agora. Sem ela o arquivo não abre e ninguém consegue recuperá-la. "
+                  "Anote no gerenciador de senhas junto com o local do arquivo.")), True),
         ("key-import", "Cadastrar este host pela chave", "Importe antes de cadastrar projetos e destinos. Identidade deste host permanece própria.",
          ("key-import", "--path", "{path}", "--passphrase-stdin"),
          (_p("path", "Chave de recuperação (.gpg)", "file"), _p("passphrase", "Senha de recuperação", "secret")), True),
         ("resolve", "Resolver conflito de conhecimento", "Resolve somente conflito selecionado; mantém cópia criptografada da versão recebida.",
          ("resolve", "--id", "{id}", "--prefer", "{prefer}"), (_p("id", "ID do conflito"), _p("prefer", "Versão a preservar: server = local, repo = recebida", "choice", choices=("server", "repo"))), True),
+        ("curate", "Curar memorial", "Gera proposta com modelo de alta capacidade e cota confirmada.",
+         ("curate", "--path", "{path}", "--expected-sha256", "{expectedSha256}", "--confirm", "CURATE"),
+         (_p("path", "Arquivo memorial.md", "file"),), True),
+        ("curate-apply", "Revisar proposta", "Mostra as mudanças e a evidência antes de atualizar o arquivo local.",
+         ("curate-apply", "--id", "{id}", "--expected-sha256", "{expectedSha256}", "--confirm", "APPLY-CURATION"),
+         (_p("id", "ID da proposta"),), True),
     ):
         preview = (("ai", "memory", "restore-plan", "--path", "{path}") if name == "restore" else
-                   ("ai", "memory", "conflict-plan", "--id", "{id}") if name == "resolve" else status)
+                   ("ai", "memory", "conflict-plan", "--id", "{id}") if name == "resolve" else
+                   ("ai", "memory", "curate-plan", "--path", "{path}") if name == "curate" else
+                   ("ai", "memory", "curate-review", "--id", "{id}") if name == "curate-apply" else status)
         result.append(replace(_a("ai.memory-" + name, "IA & Dev", title, description,
                          ("ai", "memory", *arguments, "--json"), "document-save" if name == "backup" else "view-refresh",
                          mutable=mutable, preview=preview if mutable else None, parameters=parameters,
-                         stdin_parameter="passphrase" if name.startswith("key-") else "",
+                         stdin_parameter="passphrase" if name.startswith("key-") or name == "practices-setup" else "",
                          status_args=status,
                          risk="high" if name in {"restore", "resolve"} else "normal",
                          group="Memória", visibility="advanced"), timeout_s=2700 if mutable else 120,
-                         preview_bindings=(("expectedSha256", "sha256"),) if name == "restore" else (),
+                         preview_bindings=(("expectedSha256", "sha256"),) if name in {"restore", "curate", "curate-apply"} else (),
                          impact=description if name == "resolve" else ""))
-    return result
+    guides = {
+        "practices-setup": (
+            "O que vai acontecer:\n"
+            "1. Você inventa uma senha e digita duas vezes aqui embaixo.\n"
+            "2. O PhaseZero cria sua assinatura digital neste computador e aprova a primeira versão das práticas.\n"
+            "3. Os agentes passam a consultar essas práticas antes de trabalhar.\n"
+            "Não precisa buscar nada na internet nem criar conta em outro serviço.",
+            (("O que é assinatura digital", "https://pt.wikipedia.org/wiki/Assinatura_digital"),)),
+        "practices-trust": (
+            "Use num segundo computador. Se ele já está ligado ao mesmo repositório GitHub da memória, "
+            "basta clicar em Continuar. Senão, selecione o arquivo copiado do computador principal.", ()),
+        "github-login": (
+            "Como entrar:\n"
+            "1. Uma janela de terminal abre e mostra um código de 8 caracteres (ex.: ABCD-1234).\n"
+            "2. O navegador abre a página do GitHub. Entre na sua conta — ou crie uma, é grátis.\n"
+            "3. Digite o código e clique em Authorize (Autorizar).\n"
+            "4. Volte ao painel e clique em Atualizar estado.\n"
+            "Senha e código ficam só no navegador e no terminal; o painel não vê nenhum dos dois.",
+            (("Criar conta no GitHub", "https://github.com/signup"),
+             ("Abrir página do código", "https://github.com/login/device"))),
+        "github-create": (
+            "Cria na sua conta GitHub um repositório privado só para a memória dos agentes. "
+            "Tudo vai cifrado antes de sair deste computador. Depois, outros computadores seus "
+            "usam o mesmo repositório para compartilhar o que os agentes aprenderam.",
+            (("Ver meus repositórios", "https://github.com/settings/repositories"),)),
+        "key-export": (
+            "A chave de recuperação é o que permite reabrir a memória em outro computador ou "
+            "depois de formatar este. Escolha onde salvar e crie uma senha nova.", ()),
+    }
+    return [replace(item, guide=guides[item.id[len("ai.memory-"):]][0], links=guides[item.id[len("ai.memory-"):]][1])
+            if item.id[len("ai.memory-"):] in guides else item for item in result]
 
 
 def _economy_actions(root: Path) -> list[ActionSpec]:
@@ -985,6 +1048,7 @@ def build_catalog(root: Path, platform_name: str | None = None) -> list[ActionSp
         ("ai.desktop.claude.status", "claude-desktop", "Status Claude Desktop"),
         ("ai.desktop.codex.status", "codex-desktop", "Status Codex Desktop"),
         ("ai.desktop.qwen.status", "qwen-code-desktop", "Status Qwen Code Desktop"),
+        ("ai.desktop.antigravity.status", "antigravity", "Status Google Antigravity"),
     ):
         args = ("ai", "product-status", app_id)
         actions.append(_a(
@@ -999,6 +1063,26 @@ def build_catalog(root: Path, platform_name: str | None = None) -> list[ActionSp
         ("ai", "codex", "status"), "system-search", badge="JSON",
         status_args=("ai", "codex", "status"),
     ))
+    actions.extend([
+        replace(_a(
+            "ai.desktop.antigravity.install", "IA & Dev", "Instalar Google Antigravity",
+            "Importa o pacote oficial do Antigravity App e prepara a integração com ai-memory.",
+            ("ai", "desktop", "install-antigravity", "{input}"), "system-software-install",
+            mutable=True, preview=("ai", "desktop", "plan-antigravity", "{input}"),
+            input_kind="file", input_label="Pacote do Antigravity",
+            parameters=(ActionParameter(
+                "input", "Pacote do Antigravity", "file", required=False,
+                placeholder="Antigravity.tar.gz",
+                help="Selecione o arquivo compactado baixado do Google. Em branco, o PhaseZero procura em Downloads.",
+            ),),
+        ), guide="O PhaseZero confere o arquivo, instala o aplicativo para este usuário e prepara a memória local."),
+        replace(_a(
+            "ai.desktop.antigravity.configure", "IA & Dev", "Configurar ai-memory no Antigravity",
+            "Registra a memória local e os hooks de conversa no Antigravity.",
+            ("ai", "desktop", "configure-antigravity"), "preferences-plugin",
+            mutable=True, preview=("ai", "desktop", "status-antigravity"),
+        ), impact="Atualiza a integração ai-memory nos arquivos de MCP e hooks do Antigravity."),
+    ])
     actions.append(_a(
         "ai.codex-update", "IA & Dev", "Alinhar Codex CLI e serviço",
         "Atualiza Codex e seu serviço oficial. Reinício pode interromper tarefas ativas ou na fila.",

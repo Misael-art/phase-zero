@@ -49,6 +49,10 @@ detected_agents() {
     command -v opencode >/dev/null 2>&1 && echo "opencode:open-code"
     command -v cursor >/dev/null 2>&1 && echo "cursor:cursor"
     command -v gemini >/dev/null 2>&1 && echo "gemini-cli:gemini-cli"
+    { command -v agy >/dev/null 2>&1 ||
+        [ -x "${XDG_DATA_HOME:-$HOME/.local/share}/phasezero/antigravity/current/app/antigravity" ]; } &&
+        echo "antigravity-cli:antigravity-cli"
+    command -v qwen >/dev/null 2>&1 && echo "qwen-code:qwen-code"
     { command -v grok >/dev/null 2>&1 || [ -d "$HOME/.grok" ]; } && echo "grok:grok"
     { command -v kimi >/dev/null 2>&1 || command -v kimi-code >/dev/null 2>&1 || [ -d "$HOME/.kimi" ] || [ -d "$HOME/.kimi-code" ]; } && echo "kimi-code:kimi-code"
 }
@@ -269,8 +273,49 @@ EOF
     fi
 }
 
+# Wire one agent to ai-memory with the upstream installers (the only writer of
+# the agent's ai-memory MCP entry and lifecycle hook/plugin). Prints the
+# integration row; non-zero when either half failed.
+wire_one() {
+    local cmd="$1" token="$2" client="$3" agent="$4" mcp_ok=true hook_ok=true
+    AI_MEMORY_AUTH_TOKEN="$token" "$cmd" install-mcp --client "$client" --apply \
+        --server-url "$AI_MEMORY_MCP_URL" >/dev/null 2>&1 || mcp_ok=false
+    AI_MEMORY_AUTH_TOKEN="$token" "$cmd" install-hooks --agent "$agent" --apply \
+        --project-strategy repo-root --server-url "$AI_MEMORY_ORIGIN" >/dev/null 2>&1 || hook_ok=false
+    [ "$mcp_ok" = true ] || pz_warn "ai-memory MCP wiring failed for $client"
+    [ "$hook_ok" = true ] || pz_warn "ai-memory hooks wiring failed for $agent"
+    jq -cn --arg client "$client" --arg agent "$agent" \
+        --argjson mcp "$mcp_ok" --argjson hooks "$hook_ok" \
+        '{client:$client,agent:$agent,mcp:$mcp,hooks:$hooks,ready:($mcp and $hooks)}'
+    [ "$mcp_ok" = true ] && [ "$hook_ok" = true ]
+}
+
+# Wire a single client without touching the others, and merge its row into the
+# integration state so status reflects it.
+wire_single_agent() {
+    local client="${1:-}" agent="${2:-}" cmd token row rc=0 tmp
+    [ -n "$client" ] && [ -n "$agent" ] || { pz_error "usage: setup-memory.sh wire-agent <client> <agent>"; return 1; }
+    cmd="$(ai_memory_cmd || true)"
+    [ -n "$cmd" ] || { pz_error "ai-memory not installed; run: linux/pz ai setup memory"; return 1; }
+    token="$(resolved_auth_token)"
+    row="$(wire_one "$cmd" "$token" "$client" "$agent")" || rc=1
+    mkdir -p "$AI_MEMORY_STATE_DIR"
+    tmp="$(mktemp "$AI_MEMORY_INTEGRATIONS_STATE.XXXXXX")"
+    { [ -f "$AI_MEMORY_INTEGRATIONS_STATE" ] && jq -e . "$AI_MEMORY_INTEGRATIONS_STATE" 2>/dev/null ||
+        printf '{"schemaVersion":1,"canonicalMcp":true,"clients":[]}'; } |
+        jq --argjson row "$row" --arg checkedAt "$(date -Iseconds)" '
+          .clients = (((.clients // []) | map(select(.client != $row.client))) + [$row])
+          | .checkedAt = $checkedAt
+          | .ok = (.canonicalMcp != false and
+                   ([.clients[] | select((.usageBlocked // false) | not) | (.mcp and (.hooks != false))] | all))
+        ' > "$tmp"
+    chmod 600 "$tmp"
+    mv "$tmp" "$AI_MEMORY_INTEGRATIONS_STATE"
+    return "$rc"
+}
+
 wire_agents() {
-    local cmd pair client agent token rows tmp canonical_ok=true all_ok=true mcp_ok hook_ok
+    local cmd pair client agent token rows tmp canonical_ok=true all_ok=true
     cmd="$(ai_memory_cmd || true)"
     [ -n "$cmd" ] || { pz_error "ai-memory not installed; agent wiring unavailable"; return 1; }
     mkdir -p "$AI_MEMORY_STATE_DIR"
@@ -288,23 +333,7 @@ wire_agents() {
         [ -n "$pair" ] || continue
         client="${pair%%:*}"
         agent="${pair##*:}"
-        mcp_ok=true
-        hook_ok=true
-        AI_MEMORY_AUTH_TOKEN="$token" "$cmd" install-mcp --client "$client" --apply \
-            --server-url "$AI_MEMORY_MCP_URL" >/dev/null 2>&1 || mcp_ok=false
-        AI_MEMORY_AUTH_TOKEN="$token" "$cmd" install-hooks --agent "$agent" --apply \
-            --project-strategy repo-root --server-url "$AI_MEMORY_ORIGIN" >/dev/null 2>&1 || hook_ok=false
-        if [ "$mcp_ok" != true ]; then
-            all_ok=false
-            pz_warn "ai-memory MCP wiring failed for $client"
-        fi
-        if [ "$hook_ok" != true ]; then
-            all_ok=false
-            pz_warn "ai-memory hooks wiring failed for $agent"
-        fi
-        jq -cn --arg client "$client" --arg agent "$agent" \
-            --argjson mcp "$mcp_ok" --argjson hooks "$hook_ok" \
-            '{client:$client,agent:$agent,mcp:$mcp,hooks:$hooks,ready:($mcp and $hooks)}' >> "$rows"
+        wire_one "$cmd" "$token" "$client" "$agent" >> "$rows" || all_ok=false
     done < <(detected_agents)
     if command -v openclaw >/dev/null 2>&1; then
         pz_warn "OpenClaw memory wiring skipped: managed use is blocked until per-request grants are enforceable"
@@ -381,7 +410,8 @@ case "${1:-setup}" in
         install_user_service
         ;;
     wire) wire_agents ;;
+    wire-agent) wire_single_agent "${2:-}" "${3:-}" ;;
     status) status_json ;;
     dry-run|plan) dry_run ;;
-    *) echo "usage: setup-memory.sh (setup|install|configure|service|wire|status|dry-run)"; exit 1 ;;
+    *) echo "usage: setup-memory.sh (setup|install|configure|service|wire|wire-agent <client> <agent>|status|dry-run)"; exit 1 ;;
 esac

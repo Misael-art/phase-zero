@@ -130,6 +130,32 @@ EOF
     done
 }
 
+antigravity_menu() {
+    local choice archive desktop="$PZ_ROOT/linux/ai/desktop-apps.sh"
+    while true; do
+        cat <<'EOF'
+Google Antigravity
+1. Ver pacote oficial e local do download manual
+2. Importar pacote e configurar ai-memory
+3. Status do aplicativo e da memória
+4. Abrir Antigravity
+0. Voltar
+EOF
+        read -r -p 'Selecione: ' choice || return 0
+        case "$choice" in
+            1) bash "$desktop" plan-antigravity || true ;;
+            2)
+                read -r -p 'Caminho do pacote [Downloads/Antigravity.tar.gz]: ' archive || return 0
+                bash "$desktop" install-antigravity "$archive" || true
+                ;;
+            3) bash "$desktop" status-antigravity || true ;;
+            4) bash "$desktop" launch-antigravity || true ;;
+            0) return ;;
+            *) pz_warn "Opção inválida" ;;
+        esac
+    done
+}
+
 menu_text() {
     cat <<'EOF'
 PhaseZero AI Linux
@@ -143,6 +169,7 @@ PhaseZero AI Linux
 7. Setup Claude Code
 8. Install/update Claude Desktop
 9. Install/update Qwen Code Desktop
+G. Google Antigravity
 X. Repair Codex Desktop update
 D. Desktop apps status
 S. Enable desktop auto-updates
@@ -175,6 +202,7 @@ while true; do
         7) run_action setup-claude ;;
         8) run_action install-claude-desktop ;;
         9) run_action install-qwen-desktop ;;
+        G|g) antigravity_menu ;;
         R|r) run_action router-menu ;;
         X|x) run_action repair-codex-desktop ;;
         O|o) run_action odysseus-menu ;;

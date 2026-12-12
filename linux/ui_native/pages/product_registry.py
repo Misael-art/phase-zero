@@ -27,6 +27,10 @@ from ..models import ActionSpec, ProductInstance
 from ..product_inventory import inventory_manifest, target_for
 from ..status_loader import remote_product_status_slug
 from ..widgets import ActionListRow, AdvancedActionsPanel, SectionHeader
+from .antigravity import (
+    APP_ID as ANTIGRAVITY_APP_ID, INSTALL_ID as ANTIGRAVITY_INSTALL_ID,
+    STATUS_ID as ANTIGRAVITY_STATUS_ID, AntigravityJourney,
+)
 from .base import BasePage
 
 
@@ -213,6 +217,12 @@ class ProductRegistryPage(BasePage):
         )
 
     def _status_ready(self, action_id: str, _stdout: str, payload: object) -> None:
+        if action_id == ANTIGRAVITY_STATUS_ID and self._selected_app_id == ANTIGRAVITY_APP_ID:
+            self.antigravity.render(
+                payload, failed=True,
+                can_open=bool(self._desktop_entry_for_product(self._product_by_id[ANTIGRAVITY_APP_ID])),
+            )
+            return
         if action_id != _HOST_LIST_ACTION_ID:
             return
         previous_context = self._selected_host_context()
@@ -477,9 +487,39 @@ class ProductRegistryPage(BasePage):
         self._primary_button.setToolTip("Confere status antes de escolher uma ação.")
         self._primary_button.clicked.connect(self._primary_clicked)
         layout.addWidget(self._primary_button)
-        layout.addWidget(SectionHeader("Ações disponíveis", "Ações atuais convergem neste produto e mantêm a confirmação existente."))
+        self._action_heading = SectionHeader(
+            "Ações disponíveis", "Ações atuais convergem neste produto e mantêm a confirmação existente.",
+        )
+        layout.addWidget(self._action_heading)
+        self.antigravity = AntigravityJourney(self)
+        self.antigravity.hide()
+        self.antigravity.action_requested.connect(self._antigravity_action)
+        self.antigravity.refresh_requested.connect(self.reload)
+        self.antigravity.launch_requested.connect(self._launch_antigravity)
+        self.antigravity.memory_requested.connect(lambda: self.request_category("IA & Dev", "memory"))
+        layout.addWidget(self.antigravity)
         self._detail_actions_start = layout.count()
         return page
+
+    def _antigravity_action(self, action_id: str) -> None:
+        action = self.by_id.get(action_id)
+        if (action is not None and self._selected_app_id == ANTIGRAVITY_APP_ID
+                and self._selected_context_is_actionable()):
+            self.action_requested.emit(action)
+
+    def _launch_antigravity(self) -> None:
+        if self._selected_app_id != ANTIGRAVITY_APP_ID or not self._selected_context_is_actionable():
+            return
+        entry = self._desktop_entry_for_product(self._product_by_id[ANTIGRAVITY_APP_ID])
+        if entry:
+            self.desktop_entry_requested.emit(entry)
+        else:
+            self.antigravity.show_launch_error()
+
+    def parameter_defaults(self, action: ActionSpec) -> dict[str, str]:
+        if action.id == ANTIGRAVITY_INSTALL_ID and self._selected_app_id == ANTIGRAVITY_APP_ID:
+            return {"input": self.antigravity.archive}
+        return {}
 
     def _build_comparison(self) -> QWidget:
         page = QWidget()
@@ -626,6 +666,16 @@ class ProductRegistryPage(BasePage):
             self._host_refresh_button.setEnabled(True)
         self._selected_app_id = app_id
         self._context_action_id = context_action_id
+        is_antigravity = app_id == ANTIGRAVITY_APP_ID
+        self._detail_back.setText("‹  Voltar" if is_antigravity else "‹  Todos os aplicativos")
+        if self._context_status is not None:
+            self._context_status.setVisible(not is_antigravity)
+        for widget in (self._context_label, self._product_summary, self._product_facts,
+                       self._status_label, self._primary_button, self._action_heading):
+            widget.setVisible(not is_antigravity)
+        self.antigravity.setVisible(is_antigravity)
+        if is_antigravity:
+            self.antigravity.render()
         grant_gated_app = app_id in {
             "app.claude-code", "app.opencode", "app.9router", "app.kimiproxy", "app.qwen-proxy",
             "app.deepseek-proxy", "app.mimo-proxy", "app.odysseus",
@@ -686,7 +736,8 @@ class ProductRegistryPage(BasePage):
             )
         self._clear_detail_actions()
         self._render_detail_actions()
-        self._detail_layout.addStretch()
+        if not is_antigravity:
+            self._detail_layout.addStretch()
         self._render_primary_action()
         if self._detail_scroll is not None:
             self._detail_scroll.verticalScrollBar().setValue(0)
@@ -701,6 +752,9 @@ class ProductRegistryPage(BasePage):
 
     def _render_detail_actions(self) -> None:
         self._clear_detail_actions()
+        if self._selected_app_id == ANTIGRAVITY_APP_ID:
+            self._detail_layout.addStretch()
+            return
         product = self._product_by_id.get(self._selected_app_id, {})
         all_actions = [self.by_id[item] for item in product.get("actionIds", []) if item in self.by_id]
         actions = all_actions
@@ -1209,6 +1263,8 @@ class ProductRegistryPage(BasePage):
             self._render_detail_actions()
             return
         if action_id == self._status_action_id:
+            if action_id == ANTIGRAVITY_STATUS_ID:
+                self.antigravity.render(failed=True)
             self._instances.clear()
             self._instance_id_collision = False
             self._populate_instance_selector()
@@ -1268,6 +1324,8 @@ class ProductRegistryPage(BasePage):
             self._selected_app_id = ""
             self._context_action_id = ""
             self._status_action_id = ""
+            if self._context_status is not None:
+                self._context_status.show()
             self._stack.setCurrentWidget(self._list_page)
             self.back_requested.emit()
 
@@ -1280,6 +1338,8 @@ class ProductRegistryPage(BasePage):
             self._selected_app_id = ""
             self._context_action_id = ""
             self._status_action_id = ""
+            if self._context_status is not None:
+                self._context_status.show()
             self._stack.setCurrentWidget(self._list_page)
 
     def reload(self) -> None:

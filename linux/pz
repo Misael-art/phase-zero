@@ -167,6 +167,8 @@ Usage:
   pz ai desktop check-claude   Check signed repo for a newer Claude Desktop (no changes)
   pz ai desktop update-claude  Update Claude Desktop when newer
   pz ai desktop install-qwen   Install official Qwen Code Desktop AppImage
+  pz ai desktop plan-antigravity   Show the official Antigravity App import plan
+  pz ai desktop install-antigravity [archive]  Import Antigravity and wire ai-memory
   pz ai desktop repair-codex   Repair failed Codex Desktop local update
   pz ai codex status           Compare Codex CLI and background service versions
   pz ai codex update           Update both through official Codex installer; may interrupt tasks
@@ -225,6 +227,8 @@ Usage:
   pz ai backup verify          Valida senha, paths e SHA-256 sem restaurar
   pz ai backup restore --plan  Prévia obrigatória da restauração e rollback
   pz ai memory <action>        Memória: status|install|repair|sync|backup|scope-add|device-add|github|automatic|key-export|key-import|verify|restore-plan|restore
+  pz ai memory practices       Lê práticas compartilhadas com assinatura verificada
+  pz ai memory curate-plan     Prepara curadoria de um memorial.md para revisão
   pz ai 9router status         Router health and redacted providers; clients stay blocked
   pz ai 9router install        Install loopback service; consumer use still requires grants
   pz ai 9router dashboard      Blocked until per-request connection grants are enforceable
@@ -794,6 +798,7 @@ cmd_ai() {
                     bash "$PZ_ROOT/linux/ai/desktop-apps.sh" install-claude
                     bash "$PZ_ROOT/linux/ai/desktop-apps.sh" install-services
                     ;;
+                antigravity) bash "$PZ_ROOT/linux/ai/desktop-apps.sh" install-antigravity "${@:3}" ;;
                 opencode) bash "$PZ_ROOT/linux/ai/setup-opencode.sh" ;;
                 omo|openagent|oh-my-openagent) bash "$PZ_ROOT/linux/ai/setup-omo.sh" setup ;;
                 hermes)   bash "$PZ_ROOT/linux/ai/setup-hermes.sh" ;;

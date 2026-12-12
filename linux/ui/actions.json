@@ -2597,6 +2597,30 @@
       "plan_command": "linux/pz ai memory status --json"
     },
     {
+      "name": "ai.memory-practices-setup",
+      "label": "Criar minha assinatura de práticas",
+      "command": "linux/pz ai memory practices-setup --passphrase-stdin --json",
+      "mutable": true,
+      "require_plan": true,
+      "module": "IA & Dev",
+      "elevated": false,
+      "input_kind": "",
+      "input_label": "",
+      "plan_command": "linux/pz ai memory status --json"
+    },
+    {
+      "name": "ai.memory-practices-trust",
+      "label": "Usar práticas de outro computador",
+      "command": "linux/pz ai memory practices-setup --reader --path {path} --json",
+      "mutable": true,
+      "require_plan": true,
+      "module": "IA & Dev",
+      "elevated": false,
+      "input_kind": "",
+      "input_label": "",
+      "plan_command": "linux/pz ai memory status --json"
+    },
+    {
       "name": "ai.memory-github-open-backups",
       "label": "Backups no GitHub",
       "command": "linux/pz ai memory github-open-backups --json",
@@ -2725,6 +2749,30 @@
       "input_kind": "",
       "input_label": "",
       "plan_command": "linux/pz ai memory conflict-plan --id {id}"
+    },
+    {
+      "name": "ai.memory-curate",
+      "label": "Curar memorial",
+      "command": "linux/pz ai memory curate --path {path} --expected-sha256 {expectedSha256} --confirm CURATE --json",
+      "mutable": true,
+      "require_plan": true,
+      "module": "IA & Dev",
+      "elevated": false,
+      "input_kind": "",
+      "input_label": "",
+      "plan_command": "linux/pz ai memory curate-plan --path {path}"
+    },
+    {
+      "name": "ai.memory-curate-apply",
+      "label": "Revisar proposta",
+      "command": "linux/pz ai memory curate-apply --id {id} --expected-sha256 {expectedSha256} --confirm APPLY-CURATION --json",
+      "mutable": true,
+      "require_plan": true,
+      "module": "IA & Dev",
+      "elevated": false,
+      "input_kind": "",
+      "input_label": "",
+      "plan_command": "linux/pz ai memory curate-review --id {id}"
     },
     {
       "name": "ai.tokens-apply",
@@ -4110,6 +4158,17 @@
       "input_label": ""
     },
     {
+      "name": "ai.desktop.antigravity.status",
+      "label": "Status Google Antigravity",
+      "command": "linux/pz ai product-status antigravity",
+      "mutable": false,
+      "require_plan": false,
+      "module": "IA & Dev",
+      "elevated": false,
+      "input_kind": "",
+      "input_label": ""
+    },
+    {
       "name": "ai.codex-status",
       "label": "Status Codex CLI e serviço",
       "command": "linux/pz ai codex status",
@@ -4119,6 +4178,30 @@
       "elevated": false,
       "input_kind": "",
       "input_label": ""
+    },
+    {
+      "name": "ai.desktop.antigravity.install",
+      "label": "Instalar Google Antigravity",
+      "command": "linux/pz ai desktop install-antigravity {input}",
+      "mutable": true,
+      "require_plan": true,
+      "module": "IA & Dev",
+      "elevated": false,
+      "input_kind": "file",
+      "input_label": "Pacote do Antigravity",
+      "plan_command": "linux/pz ai desktop plan-antigravity {input}"
+    },
+    {
+      "name": "ai.desktop.antigravity.configure",
+      "label": "Configurar ai-memory no Antigravity",
+      "command": "linux/pz ai desktop configure-antigravity",
+      "mutable": true,
+      "require_plan": true,
+      "module": "IA & Dev",
+      "elevated": false,
+      "input_kind": "",
+      "input_label": "",
+      "plan_command": "linux/pz ai desktop status-antigravity"
     },
     {
       "name": "ai.codex-update",

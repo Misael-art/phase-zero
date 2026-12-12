@@ -232,8 +232,8 @@ class CodexProfiles:
 
     def require_web_enabled(self, row: dict) -> None:
         if not self.web_access(row)["enabled"]:
-            raise ProfileError("Codex Web desabilitado nesta conta. Padrão automático habilita somente Pro; "
-                               "ajuste Acesso Web no painel ou entre na conta Pro pelo Desktop.")
+            raise ProfileError("Codex Web desabilitado nesta conta. O modo automático habilita Pro e Pro Lite. "
+                               "Ajuste Acesso Web no painel.")
 
     def add(self, label: str, color: str | None = None) -> dict:
         label = _text(label)
@@ -493,7 +493,9 @@ class CodexProfiles:
         if row["id"] == "current":
             return
         base = self.profile_base(row)
+        native_desktop = base / "desktop/native"
         paths = [self.root, self.runtime_root, base, *(base / name for name in ("native", "web", "browser", "desktop")),
+                 native_desktop, *(native_desktop / name for name in ("config", "state", "cache", "electron")),
                  *(base / "web" / name for name in ("core-home", "codex-home", "launcher-data", "packages"))]
         if any(path.is_symlink() for path in paths):
             raise ProfileError("Perfil redirecionado por link simbólico; acesso bloqueado para preservar contas.")
@@ -616,6 +618,29 @@ class CodexProfiles:
             env['PZ_CHATGPT_WEB_ACCOUNT_COLOR'] = WEB_COLORS[web_color]
         return Bridge(env=env)
 
+    def web_snapshot(self, row: dict) -> dict:
+        from linux.ai.chatgpt_web_bridge import BridgeError, DEFAULT_WEB_MODE
+        bridge = self.bridge(row)
+        try:
+            state = bridge.load_state()
+        except BridgeError:
+            return {"configured": False, "supported": False, "stateUnreadable": True}
+        config = bridge.upstream_config() or {}
+        package = bridge.package_state(verify=False)
+        version = bridge.package_plan(bridge.asset()) if package["state"] != "unsupported" else None
+        shared = (bridge.paths.pin_root / "packages" / version["version"] / bridge.asset()["name"]
+                  if bridge.paths.instance and version else None)
+        try:
+            reusable = bool(shared and shared.is_file() and shared.stat().st_size == version["size"])
+        except OSError:
+            reusable = False
+        return {"configured": bool(state.get("optIn") and config.get("mode") in {"browser-only", "full"}),
+                "mode": config.get("mode"), "desiredMode": state.get("desiredMode", DEFAULT_WEB_MODE),
+                "optIn": bool(state.get("optIn")), "supported": bool(version),
+                "downloadAvailable": bool(version and bridge.downloaded_appimage(bridge.asset())),
+                "packageAvailable": package["state"] == "present-unchecked" or reusable,
+                "package": version, "lastToolTest": bridge.last_tool_test(state)}
+
     def status(self) -> dict:
         profiles = self.rows()
         rows = [dict(self._current), *(row for row in reversed(profiles) if not row.get("archived")),
@@ -623,13 +648,18 @@ class CodexProfiles:
         colors = self.web_colors()
         rows = [{**row, "webColor": colors[row['id']]} for row in rows]
         # Local evidence only. Presence must never be called authenticated.
-        return {"schemaVersion": 1, "profiles": [
-            {**row, "nativeCredential": "present" if (self.native_home(row) / "auth.json").is_file()
-             else "unknown", "session": "unverified", "quota": "unknown",
-             "webConfigured": self.bridge(row).paths.state.is_file(),
-             "webAccess": self.web_access(row)}
-            for row in rows], "cliInstalled": bool(shutil.which("codex", path=self.env.get("PATH"))),
-            "desktopInstalled": bool(shutil.which("codex-desktop", path=self.env.get("PATH")))}
+        profiles = []
+        for row in rows:
+            web = self.web_snapshot(row)
+            credential = (self.native_home(row) / "auth.json").is_file()
+            profiles.append({**row, "nativeCredential": "present" if credential else "unknown",
+                             "session": "unverified", "quota": "unknown", "web": web,
+                             "webConfigured": web["configured"], "webAccess": self.web_access(row)})
+        web_desktop = self.bridge(self._current).desktop_runtime()
+        return {"schemaVersion": 1, "profiles": profiles,
+            "cliInstalled": bool(shutil.which("codex", path=self.env.get("PATH"))),
+            "desktopInstalled": bool(web_desktop or shutil.which("codex-desktop", path=self.env.get("PATH"))),
+            "webDesktopAvailable": web_desktop is not None}
 
     @staticmethod
     def icon_svg(row: dict, *, web_color: str | None = None) -> str:
@@ -650,21 +680,18 @@ class CodexProfiles:
         row = self.require_active(profile_id)
         if surface == "web":
             self.require_web_enabled(row)
-        self.prepare_native(row)
-        if surface == "web":
             bridge = self.bridge(row)
             bridge.require_opt_in(bridge.load_state())
+            bridge.require_surface("desktop")
             if row["id"] != "current":
                 self.check_desktop_socket_path(bridge.paths.codex_home)
-                if not self.desktop_profiles_supported():
-                    raise ProfileError("Launcher Desktop sem isolamento de múltiplas contas comprovado.")
+            self.prepare_native(row)
             if not bridge.launcher_active() or not bridge.runner.port_in_use(bridge.paths.port):
-                self.prepare_web_package(profile_id)
+                if not bridge.upstream_config():
+                    raise ProfileError("Prepare o Codex Web antes de abrir.")
                 bridge.setup(login_wait=0)
-            # Idempotent upstream flow also verifies a previously configured
-            # tunnel/connector; an old Full flag alone does not prove access.
-            bridge.tools_enable()
-            return bridge.desktop("tools")
+            return bridge.desktop(bridge.default_desktop_mode())
+        self.prepare_native(row)
         env = self.profile_env(row)
         if surface == "browser":
             browser = next((shutil.which(name, path=self.env.get("PATH")) for name in
@@ -679,25 +706,41 @@ class CodexProfiles:
             command = [browser, f"--user-data-dir={profile}", f"--class=phasezero-codex-{profile_id}-browser",
                        "--new-window", "https://chatgpt.com/codex"]
         elif surface == "desktop":
+            from linux.ai.chatgpt_web_bridge import find_official_desktop, focus_desktop_instance
+
+            isolated = profile_id != "current"
             executable = shutil.which("codex-desktop", path=env.get("PATH"))
-            if not executable:
-                raise ProfileError("Codex Desktop não instalado; use Preparar Codex Desktop no painel.")
-            if profile_id != "current":
+            if isolated:
                 self.check_desktop_socket_path(self.native_home(row))
-                if not self.desktop_profiles_supported():
+            if executable and (not isolated or self.desktop_profiles_supported()):
+                command = [executable]
+                if isolated:
+                    with socket.socket() as probe:
+                        probe.settimeout(0.2)
+                        port = int(env["CODEX_WEBVIEW_PORT"])
+                        if probe.connect_ex(("127.0.0.1", port)) == 0:
+                            pid = focus_desktop_instance(env)
+                            if pid is not None:
+                                return {"started": False, "focused": True, "profileId": profile_id,
+                                        "surface": surface, "pid": pid}
+                            raise ProfileError("Janela deste perfil já aberta ou porta ocupada. Selecione a janela pelo ícone da conta.")
+                    command.append("--new-instance")
+            elif official := find_official_desktop():
+                command = [official]
+                if isolated:
+                    electron = Path(env.pop("CODEX_ELECTRON_USER_DATA_DIR"))
+                    _private(electron.parent)
+                    _private(electron)
+                    env.pop("CODEX_WEBVIEW_PORT")
+                    env.pop("CODEX_MULTI_LAUNCH_PORT_RANGE")
+                    env["CODEX_ELECTRON_USER_DATA_PATH"] = str(electron)
+                    command.append(f"--user-data-dir={electron}")
+            else:
+                if executable:
                     raise ProfileError("Launcher Desktop sem isolamento de múltiplas contas comprovado. CLI continua disponível.")
-                with socket.socket() as probe:
-                    probe.settimeout(0.2)
-                    if probe.connect_ex(("127.0.0.1", int(env["CODEX_WEBVIEW_PORT"]))) == 0:
-                        from linux.ai.chatgpt_web_bridge import focus_desktop_instance
-                        pid = focus_desktop_instance(env)
-                        if pid is not None:
-                            return {"started": False, "focused": True, "profileId": profile_id,
-                                    "surface": surface, "pid": pid}
-                        raise ProfileError("Janela deste perfil já aberta ou porta ocupada. Selecione a janela pelo ícone da conta.")
-            command = [executable]
-            if profile_id != "current":
-                command += ["--new-instance", f"--class=phasezero-codex-{profile_id}"]
+                raise ProfileError("Codex Desktop não instalado; use Preparar Codex Desktop no painel.")
+            if isolated:
+                command.append(f"--class=phasezero-codex-{profile_id}")
         else:
             raise ProfileError("Superfície desconhecida.")
         process = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
@@ -719,59 +762,33 @@ class CodexProfiles:
 
     def _terminal(self, profile_id: str, task: str) -> dict:
         row = self.require_active(profile_id)
-        if task == "web-setup":
+        if task.startswith("web-"):
             self.require_web_enabled(row)
         pz = Path(__file__).resolve().parents[1] / "pz"
         command = [str(pz), "ai", "codex-profiles"]
-        command += ["web", profile_id, "setup"] if task == "web-setup" else [task, profile_id]
+        if task == "web-key":
+            command += ["web", profile_id, "tunnel", "key", "store"]
+            if shutil.which("kdialog", path=self.env.get("PATH")):
+                command.append("--password-dialog")
+        elif task in {"web-setup", "web-setup-browser"}:
+            command += ["web", profile_id, "setup"]
+            if task == "web-setup-browser":
+                command += ["--mode", "browser-only"]
+        else:
+            command += [task, profile_id]
         terminal = next((name for name in ("konsole", "gnome-terminal", "xterm")
                          if shutil.which(name, path=self.env.get("PATH"))), None)
         if terminal is None:
             raise ProfileError("Terminal não encontrado. Execute login pelo comando do perfil.")
         title = "Codex · " + self.get(profile_id)["label"]
-        prefix = {"konsole": ["konsole", "--separate", "-p", f"tabtitle={title}", "-e"],
+        hold = ["--hold"] if task.startswith("web-") else []
+        prefix = {"konsole": ["konsole", "--separate", *hold, "-p", f"tabtitle={title}", "-e"],
                   "gnome-terminal": ["gnome-terminal", "--title", title, "--"],
-                  "xterm": ["xterm", "-T", title, "-e"]}[terminal]
+                  "xterm": ["xterm", *(["-hold"] if hold else []), "-T", title, "-e"]}[terminal]
         process = subprocess.Popen(prefix + command, env=self.env, stdin=subprocess.DEVNULL,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                    start_new_session=True)
         return {"started": True, "profileId": profile_id, "task": task, "pid": process.pid}
-
-    def prepare_web_package(self, profile_id: str) -> None:
-        """Reuse only the pinned public archive. Never copy a login or download.
-
-        Upstream's archive is >70 MB. Fetching it requires the existing manual
-        download journey, even when setup is initiated in the panel.
-        """
-        from linux.ai.chatgpt_web_bridge import PIN, sha256_file, DISK_MARGIN_BYTES
-        row = self.get(profile_id)
-        bridge = self.bridge(row)
-        asset = bridge.asset()
-        target = bridge.paths.package(asset)
-        if target.is_file() and target.stat().st_size == asset["size"] and sha256_file(target) == asset["sha256"]:
-            return
-        original = self.bridge(dict(CURRENT)).paths.package(asset)
-        if (profile_id == "current" or not original.is_file()
-                or original.stat().st_size != asset["size"] or sha256_file(original) != asset["sha256"]):
-            raise ProfileError(
-                f"Download manual necessário ({asset['size']} bytes): "
-                f"https://github.com/{PIN['repository']}/releases/download/{PIN['tag']}/{asset['name']} · "
-                f"SHA-256 {asset['sha256']} · destino {target}")
-        _private(bridge.paths.root)
-        _private(target.parent)
-        if shutil.disk_usage(target.parent).free < asset["size"] + DISK_MARGIN_BYTES:
-            raise ProfileError("Espaço insuficiente para reutilizar pacote Web com margem de recuperação.")
-        temporary = target.with_suffix(".reuse")
-        try:
-            shutil.copyfile(original, temporary)
-            temporary.chmod(0o400)
-            if sha256_file(temporary) != asset["sha256"]:
-                raise ProfileError("Arquivo reutilizado não confere com o pin; sessões preservadas.")
-            os.replace(temporary, target)
-        finally:
-            temporary.unlink(missing_ok=True)
-        ledger_record(module="ai-codex-profiles", action="reuse-public-package", created=[str(target)],
-                      reversible=True)
 
     def desktop_dir(self) -> Path:
         try:
@@ -1008,6 +1025,8 @@ class CodexProfiles:
 
 
 def main(argv: list[str] | None = None) -> int:
+    from linux.ai.chatgpt_web_bridge import BridgeError, PLAN_MCP_CAPABILITY, WEB_OPT_IN
+
     parser = argparse.ArgumentParser(prog="pz ai codex-profiles")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--redacted", action="store_true", help="omite identificação local na saída")
@@ -1033,9 +1052,26 @@ def main(argv: list[str] | None = None) -> int:
     policy = sub.add_parser("web-policy")
     policy.add_argument("id")
     policy.add_argument("--mode", choices=("auto", "on", "off"), required=True)
+    consent = sub.add_parser("web-opt-in")
+    consent.add_argument("id")
+    consent.add_argument("--acknowledge-web-risks", action="store_true", required=True)
     tools = sub.add_parser("web-tools")
     tools.add_argument("id")
-    tools.add_argument("--action", choices=("status", "enable"), default="status")
+    tools.add_argument("--action", choices=("status", "enable", "test", "disable"), default="status")
+    tools.add_argument("--tunnel-id")
+    tools.add_argument("--connector-wait", type=int, default=0)
+    tools.add_argument("--connector-name-suffix")
+    tools.add_argument("--acknowledge-turn", action="store_true")
+    archive = sub.add_parser("web-archive")
+    archive.add_argument("id")
+    archive.add_argument("action", choices=("plan", "import", "check-update", "update"))
+    archive.add_argument("--file")
+    eligibility = sub.add_parser("web-eligibility")
+    eligibility.add_argument("id")
+    eligibility.add_argument("--plan", choices=sorted(PLAN_MCP_CAPABILITY), required=True)
+    eligibility.add_argument("--developer-mode", choices=("yes", "no", "unknown"), required=True)
+    eligibility.add_argument("--tunnel-permission", choices=("none", "use", "manage"), required=True)
+    eligibility.add_argument("--single-user-trusted", choices=("yes", "no"), required=True)
     for verb in ("open", "login", "shortcuts", "web", "archive", "restore"):
         command = sub.add_parser(verb)
         command.add_argument("id")
@@ -1045,7 +1081,8 @@ def main(argv: list[str] | None = None) -> int:
             command.add_argument("args", nargs=argparse.REMAINDER)
     terminal = sub.add_parser("terminal")
     terminal.add_argument("id")
-    terminal.add_argument("--task", choices=("login", "cli", "web-setup"), required=True)
+    terminal.add_argument("--task", choices=("login", "cli", "web-setup", "web-setup-browser", "web-key"),
+                          required=True)
     cli = sub.add_parser("cli")
     cli.add_argument("id")
     cli.add_argument("args", nargs=argparse.REMAINDER)
@@ -1081,21 +1118,76 @@ def main(argv: list[str] | None = None) -> int:
             result = manager.rename(args.id, args.label, args.color)
         elif args.command == "web-policy":
             result = manager.set_web_policy(args.id, args.mode)
+        elif args.command == "web-opt-in":
+            row = manager.require_active(args.id)
+            manager.require_web_enabled(row)
+            result = manager.bridge(row).opt_in(WEB_OPT_IN)
+        elif args.command == "web-archive":
+            row = manager.require_active(args.id)
+            manager.require_web_enabled(row)
+            bridge = manager.bridge(row)
+            if args.action == "plan":
+                result = bridge.plan("desktop")
+                if args.file:
+                    info = result["package"]
+                    chosen = Path(args.file).expanduser()
+                    if not info or not chosen.is_file() or chosen.stat().st_size != info["size"]:
+                        raise ProfileError("Selecione o AppImage da versão e do tamanho informados no plano.")
+            elif args.action == "import":
+                if not args.file:
+                    raise ProfileError("Selecione o AppImage baixado.")
+                result = bridge.import_package(Path(args.file).expanduser())
+            elif args.action == "check-update":
+                result = bridge.update_check()
+            else:
+                result = bridge.update(package=Path(args.file).expanduser() if args.file else None)
+        elif args.command == "web-eligibility":
+            row = manager.require_active(args.id)
+            manager.require_web_enabled(row)
+            result = manager.bridge(row).record_eligibility(
+                args.plan, args.developer_mode, args.tunnel_permission, args.single_user_trusted)
         elif args.command == "web-tools":
             row = manager.require_active(args.id)
             bridge = manager.bridge(row)
-            if args.action == "enable":
+            if args.action != "status":
                 manager.require_web_enabled(row)
-                bridge.tools_enable()
-            checks = (bridge.tools_steps() if bridge.load_state().get("optIn") else
-                      {"ready": False, "steps": [{"id": "setup", "ok": False}], "next": {"id": "setup"}})
-            result = {"connectionReady": checks["ready"], "executionVerified": False,
-                      "checks": {step["id"]: step["ok"] for step in checks["steps"]},
-                      "nextStep": (checks.get("next") or {}).get("id"),
-                      "guidance": "Ferramentas exigem login Web, permissões MCP e chave de túnel "
-                                  "desta conta no cofre. Consulte requisitos no cartão IA & Dev. "
-                                  "Acesso ao host respeita sandbox e aprovação do perfil. "
-                                  "Esta consulta verifica conexão; execução exige teste real de ferramenta."}
+            if args.action == "enable":
+                bridge.tools_enable(args.tunnel_id or None, connector_wait=args.connector_wait,
+                                    connector_name_suffix=args.connector_name_suffix or None)
+            elif args.action == "disable":
+                bridge.tools_disable()
+            proof = bridge.tools_test(args.acknowledge_turn) if args.action == "test" else None
+            state = bridge.load_state()
+            checklist = (bridge.tools_steps() if state.get("optIn") else
+                         {"ready": False, "steps": [{"id": "setup", "ok": False}], "next": {"id": "setup"}})
+            health = bridge.tools_check() if checklist["ready"] else {"ready": False}
+            last_test = proof or bridge.last_tool_test(state) or {}
+            sandbox = bridge.sandbox_status()
+            next_step = (checklist.get("next") or {}).get("id")
+            tips = {
+                "setup": "Importe o AppImage e use Preparar / login Web.",
+                "eligibility": "Use Registrar permissões nesta conta.",
+                "plan": "Confira se o plano e o workspace oferecem MCP no ChatGPT.",
+                "plan-full": "Confira a permissão de ações do conector neste workspace.",
+                "developer-mode": "Ative o modo desenvolvedor no ChatGPT e atualize as permissões.",
+                "tunnel-permission": "Confira a permissão do túnel na plataforma OpenAI.",
+                "single-user": "Confirme as sessões locais antes de registrar permissões.",
+                "runtime-key": "Use Guardar chave do túnel. A chave precisa de Tunnels Read + Use.",
+                "auto-approve": "Desligue a aprovação automática na página MCP do launcher.",
+                "full-runtime": "Confira a versão do runtime em Ver atualização.",
+                "launcher-mode": "Use Conectar Full e informe o ID do túnel na primeira conexão.",
+                "tunnel": "Confira o túnel na plataforma OpenAI e use Conectar Full.",
+                "connector": "Reconecte o conector ao túnel no ChatGPT e verifique de novo.",
+            }
+            result = {"ok": proof["ok"] if proof else True,
+                      "connectionReady": health["ready"], "executionVerified": bool(last_test.get("ok")),
+                      "lastToolTestAt": last_test.get("at"),
+                      "checks": {step["id"]: step["ok"] for step in checklist["steps"]},
+                      "nextStep": next_step or ("bridge" if not health["ready"] else None),
+                      "sandbox": {"mode": sandbox["effectiveSandbox"], "approval": sandbox["effectiveApproval"],
+                                  "applied": sandbox["applied"]},
+                      "guidance": ("Abra Full ou teste uma leitura de ferramenta." if health["ready"] else
+                                   tips.get(next_step, "Retome Preparar / login Web para reparar a rota."))}
         elif args.command == "shortcuts":
             result = manager.shortcuts(args.id)
         elif args.command in {"archive", "restore"}:
@@ -1107,13 +1199,16 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "web":
             from linux.ai.chatgpt_web_bridge import main as bridge_main
             bridge = manager.bridge(manager.require_active(args.id))
-            if args.args[:1] in (["setup"], ["fetch"]):
-                manager.require_web_enabled(manager.get(args.id))
-                manager.prepare_native(manager.get(args.id))
-                manager.prepare_web_package(args.id)
+            command = next((value for value in args.args if value != "--json"), "")
+            if command in {"setup", "fetch", "install", "launch", "desktop", "codex", "tunnel",
+                           "smoke", "tools", "update", "eligibility", "import-package"}:
+                row = manager.require_active(args.id)
+                manager.require_web_enabled(row)
+                if command == "setup":
+                    manager.prepare_native(row)
             # main's explicit env seam keeps one bridge implementation.
             exit_code = bridge_main(args.args, env=bridge.env)
-            if args.args[:1] == ["setup"] and exit_code == 0 and args.id != "current":
+            if command == "setup" and bridge.upstream_config() and args.id != "current":
                 manager.shortcuts(args.id)
             return exit_code
         else:
@@ -1128,21 +1223,45 @@ def main(argv: list[str] | None = None) -> int:
     except (ProfileError, OSError) as error:
         print(json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False))
         return 1
-    except RuntimeError as error:
-        print(json.dumps({"ok": False, "code": getattr(error, "code", "profile-web-unavailable"),
-                          "error": "Perfil Web ou ferramentas indisponíveis. Conclua Preparar / login Web "
-                                   "e use Verificar conexão nesta conta para identificar requisito pendente."}))
+    except BridgeError as error:
+        messages = {
+            "desktop-missing": "Instale o launcher Codex Desktop compatível pelo painel.",
+            "desktop-isolation": "Este launcher Desktop não isola a conta selecionada.",
+            "tools-not-ready": "Full pendente. Use Verificar conexão nesta conta.",
+            "manual-download": "Selecione o AppImage indicado no plano de instalação ou atualização.",
+            "hash-mismatch": "O SHA-256 do arquivo difere do publicado. Baixe o AppImage outra vez.",
+            "size-mismatch": "O tamanho do arquivo difere do publicado. Confira a versão ou conclua o download.",
+            "opt-in-required": "Conclua Preparar / login Web nesta conta para aceitar a integração.",
+            "tunnel-missing": "Informe o ID do túnel no passo Conectar Full.",
+            "tools-enable-failed": "A configuração anterior foi restaurada. Confira o túnel e o conector no ChatGPT.",
+            "fresh-conversation-conflict": "Desligue conversa nova por turno no launcher em modo manual.",
+            "turn-consent-required": "Confirme o uso de um turno antes de testar ferramenta.",
+        }
+        detail = messages.get(error.code, "Operação Web pendente. Confira os requisitos desta conta.")
+        print(json.dumps({"ok": False, "code": error.code,
+                          "error": detail if args.redacted else str(error)}, ensure_ascii=False))
         return 1
     if args.redacted:
         if args.command == "list":
             result = {"schemaVersion": 1, "total": len(result["profiles"]),
                       "secretsRedacted": True, "identityRedacted": True}
+        elif args.command == "web-archive":
+            summary = {key: result[key] for key in ("package", "imported", "sha256", "defaultMode",
+                       "current", "latest", "available", "recoveryPending", "update", "version", "from", "to")
+                       if key in result}
+            if isinstance(summary.get("package"), dict):
+                summary["package"] = {key: value for key, value in summary["package"].items()
+                                      if key != "destination"}
+            if "preflight" in result:
+                summary["blocked"] = result["preflight"]["blocked"]
+            result = {"ok": True, **summary}
         else:
             summary = {key: result[key] for key in ('removed', 'selected', 'dryRun',
                        'primaryPreserved', 'primaryWebPreserved', 'remoteRevocation',
                        'accounts', 'organized', 'hiddenDuplicates', 'visibleLaunchersPerActiveAccount',
                        'primaryFirst', 'preservesApplicationsAndSessions',
-                       'connectionReady', 'executionVerified', 'checks', 'nextStep', 'guidance') if key in result}
+                       'connectionReady', 'executionVerified', 'lastToolTestAt', 'sandbox',
+                       'checks', 'nextStep', 'guidance') if key in result}
             if 'runtimeRemaining' in result:
                 summary['runtimeRemainingCount'] = len(result['runtimeRemaining'])
             result = {"ok": result.get('ok', True), "operation": args.command,
