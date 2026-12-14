@@ -18,6 +18,8 @@ class Runner(QObject):
 
 @pytest.fixture
 def panel(tmp_path, monkeypatch):
+    for key in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"):
+        monkeypatch.delenv("PZ_CODEX_ACCOUNTS_" + key, raising=False)
     app = QApplication.instance() or QApplication([])
     for key, folder in (("HOME", "home"), ("XDG_DATA_HOME", "data"),
                         ("XDG_CONFIG_HOME", "config"), ("XDG_STATE_HOME", "state")):
@@ -230,3 +232,30 @@ assert image.pixelColor(52, 64).alpha() == 0
 """
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stderr
+
+
+def test_web_model_recovery_targets_only_selected_profile(panel):
+    widget, manager, a, b, app = panel
+    manager.set_web_policy(a["id"], "on")
+    bridge = manager.bridge(a)
+    bridge.opt_in({"experimental", "unofficial", "unsigned", "same-user-boundary", "no-quota-promise"})
+    bridge.paths.core_home.mkdir(exist_ok=True)
+    (bridge.paths.core_home / "config.json").write_text('{"mode":"full","useTemporaryChats":true}')
+    bridge.paths.codex_home.mkdir(exist_ok=True)
+    (bridge.paths.codex_home / "models_cache.json").write_text(json.dumps({"models": [
+        {"slug": "chatgpt-web/luna", "display_name": "Luna (Web)", "visibility": "list"}]}))
+    widget.refresh()
+    app.sendPostedEvents(None, QEvent.DeferredDelete)
+    labels = " ".join(label.text() for label in widget.findChildren(QLabel))
+    assert "Só Luna" in labels and "temporárias" in labels
+    actions = []
+    widget.action_requested.connect(actions.append)
+    widget.findChild(QPushButton, "codexProfileWebRefresh").click()
+    assert actions[-1].args[-4:] == ("web-tools", a["id"], "--action", "refresh-models")
+    assert actions[-1].mutable
+    toggle = widget.findChild(QPushButton, "codexProfileWebSettings")
+    assert not toggle.isChecked()
+    toggle.click()
+    assert toggle.isChecked()
+    widget.findChild(QPushButton, "codexProfileWebRead").click()
+    assert actions[-1].args[-4:] == ("web-tools", a["id"], "--action", "isolated")

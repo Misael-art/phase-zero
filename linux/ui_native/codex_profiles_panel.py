@@ -281,32 +281,53 @@ class CodexProfilesPanel(QWidget):
         checked = web["lastToolTest"] or {}
         mode = "Full" if web["desiredMode"] == "full" else "Somente Web"
         available = web["packageAvailable"] or web["downloadAvailable"]
-        detail = (f"Modo escolhido: {mode} · AppImage {plan['version']}."
-                  + (" Pacote local disponível para conferência." if web["packageAvailable"] else
-                     " AppImage em Downloads. A preparação confere e importa o arquivo."
-                     if web["downloadAvailable"] else
-                     " Baixe o AppImage em Downloads ou selecione o arquivo em outra pasta.")
-                  + ("" if desktop_installed else " Launcher isolado indisponível para abrir o Desktop Web.")
-                  + (" Transporte Web preparado. Conecte Full para abrir."
-                     if web["mode"] == "browser-only" and mode == "Full" else "")
-                  + (" Ferramenta de leitura confirmada no último teste." if checked.get("ok") else
-                     " Último teste de ferramenta falhou." if checked else ""))
+        if web["configured"]:
+            models = web.get("visibleModels") or []
+            catalog = (f"{len(models)} modelos Web no catálogo local" if models else
+                       "Catálogo local ainda vazio")
+            if models and all("luna" in model.lower() for model in models):
+                catalog = "Só Luna no catálogo local. Confira o login e atualize os modelos"
+            detail = f"{mode} · {catalog}.\nAbra uma tarefa na pasta do projeto e escolha um modelo (Web)."
+            if mode == "Full":
+                permission = {"read-only": "Somente leitura", "workspace-write": "Edição no projeto",
+                              "danger-full-access": "Acesso irrestrito"}.get(web.get("sandboxMode"))
+                if permission:
+                    detail += f" {permission}."
+                detail += (" Leitura confirmada no último teste." if checked.get("ok") else
+                           " Último teste de leitura falhou." if checked else " Leitura ainda sem teste.")
+                if web.get("temporaryChats") is True:
+                    detail += " Conversas temporárias podem ocultar o conector."
+        else:
+            detail = f"{mode} · AppImage {plan['version']}. " + (
+                "Pacote local disponível para conferência." if web["packageAvailable"] else
+                "AppImage em Downloads. A preparação confere e importa o arquivo."
+                if web["downloadAvailable"] else
+                "Baixe o AppImage em Downloads ou selecione o arquivo em outra pasta.")
+        if not desktop_installed:
+            detail += " Launcher isolado indisponível para abrir o Desktop Web."
+        if web["mode"] == "browser-only" and mode == "Full":
+            detail += " Abra Configuração e conecte o Full."
         label = QLabel(detail)
+        label.setTextFormat(Qt.TextFormat.PlainText)
         label.setWordWrap(True)
         layout.addWidget(label)
         grid = QGridLayout()
-        position = 0
+        settings = QWidget()
+        settings_grid = QGridLayout(settings)
+        settings_grid.setContentsMargins(0, 0, 0, 0)
+        everyday = {"codexProfileWeb", "codexProfileWebToolsStatus",
+                    "codexProfileWebRefresh", "codexProfileWebToolsTest"}
 
         def action(label, name, args, *, enabled=True, primary=False, **options):
-            nonlocal position
             button = QPushButton(label)
             button.setObjectName("primaryButton" if primary else name)
             button.setProperty("webRole", name)
             button.setProperty("profileId", profile)
             button.setEnabled(enabled)
             button.clicked.connect(lambda: self._request(label, args, **options))
-            grid.addWidget(button, position // 2, position % 2)
-            position += 1
+            target = settings_grid if web["configured"] and name not in everyday else grid
+            position = target.count()
+            target.addWidget(button, position // 2, position % 2)
 
         if not web["optIn"]:
             action("Ativar integração Web", "codexProfileWebOptIn",
@@ -327,11 +348,26 @@ class CodexProfilesPanel(QWidget):
         task = "web-setup-browser" if web["desiredMode"] == "browser-only" else "web-setup"
         action("Preparar / login Web", "codexProfileWebSetup", ("terminal", profile, "--task", task),
                enabled=web["optIn"], primary=web["optIn"] and available and not web["configured"])
-        action("Verificar conexão", "codexProfileWebToolsStatus", connection)
         if web["configured"]:
-            action("Abrir " + mode, "codexProfileWeb", ("open", profile, "--surface", "web"),
+            action("Abrir Codex Web", "codexProfileWeb", ("open", profile, "--surface", "web"),
                    enabled=desktop_installed and web["mode"] == web["desiredMode"],
                    primary=desktop_installed and web["mode"] == web["desiredMode"])
+        action("Verificar conexão", "codexProfileWebToolsStatus", connection)
+        if web["configured"]:
+            if web["mode"] == "full":
+                action("Atualizar modelos Web", "codexProfileWebRefresh",
+                       (*tools, "--action", "refresh-models"), mutable=True, preview=connection,
+                       guide="Feche o Codex Web desta conta. Depois da atualização, reabra pelo atalho.",
+                       impact="Reinicia a conexão deste perfil e consulta os modelos disponíveis na conta.")
+            if web.get("sandboxMode") == "read-only":
+                action("Permitir edição no projeto", "codexProfileWebWrite",
+                       (*tools, "--action", "workspace"), mutable=True, preview=connection,
+                       impact="Feche o Codex Web desta conta. Permite gravar no projeto aberto, "
+                              "com aprovação sob demanda e rede restrita.")
+            else:
+                action("Restringir a leitura", "codexProfileWebRead",
+                       (*tools, "--action", "isolated"), mutable=True, preview=connection,
+                       impact="Feche o Codex Web desta conta. Alterações passam a exigir autorização.")
             action("Registrar permissões", "codexProfileWebEligibility",
                    ("web-eligibility", profile, "--plan", "{plan}", "--developer-mode", "{developer}",
                     "--tunnel-permission", "{permission}", "--single-user-trusted", "{user}"),
@@ -379,6 +415,19 @@ class CodexProfilesPanel(QWidget):
                        impact="Atualiza o runtime compartilhado. Feche o Codex do perfil Web antes de continuar.",
                        timeout=600)
         layout.addLayout(grid)
+        if settings_grid.count():
+            toggle = QPushButton("Configuração e manutenção ▾")
+            toggle.setObjectName("codexProfileWebSettings")
+            toggle.setCheckable(True)
+            settings.setVisible(False)
+            toggle.toggled.connect(settings.setVisible)
+            toggle.toggled.connect(lambda active: toggle.setText(
+                "Ocultar configuração ▴" if active else "Configuração e manutenção ▾"))
+            layout.addWidget(toggle)
+            layout.addWidget(settings)
+            toggle.setChecked(web["mode"] != web["desiredMode"])
+        else:
+            settings.deleteLater()
 
     def remove_profiles(self, row=None):
         args = ("remove", "--id", row["id"]) if row else ("remove", "--all-custom")
@@ -505,6 +554,13 @@ class CodexProfilesPanel(QWidget):
             if not self.hidden:
                 identity.addWidget(QLabel(row["id"]))
             layout.addLayout(identity)
+            if row.get("pathBlocked"):
+                warning = QLabel("Perfil bloqueado por redirecionamento de pasta. "
+                                 "Confira os links simbólicos antes de reabrir esta conta.")
+                warning.setWordWrap(True)
+                layout.addWidget(warning)
+                self.cards.addWidget(card)
+                continue
             if row.get("archived"):
                 archived = QLabel("Arquivada. Sessões e dados preservados; aplicativos abertos continuam ativos.")
                 archived.setWordWrap(True)

@@ -2565,3 +2565,67 @@ def test_composer_compat_pass_targets_only_chatgpt_pages(tmp_path, monkeypatch):
 
     assert bridge_module.dom_compat_pass(devtools) == 1
     assert seen == ["ws://127.0.0.1:9222/a", "ws://127.0.0.1:9222/d"]
+
+
+def test_open_profile_waits_for_full_without_reconfiguring_or_racing(host, monkeypatch):
+    bridge, runner, _ = ready_host(host, monkeypatch, mode="full")
+    tools_gate_met(bridge)
+    with bridge.opening_profile(), pytest.raises(BridgeError) as error:
+        bridge.open_profile("web")
+    assert error.value.code == "opening"
+    attempts = []
+    def connect():
+        attempts.append(True)
+        if len(attempts) < 3:
+            raise BridgeError("aguarde", "tunnel-unavailable")
+    monkeypatch.setattr(bridge, "require_full_connection", connect)
+    monkeypatch.setattr(bridge, "tools_enable", lambda **kw: pytest.fail("reset"))
+    assert bridge.open_profile("web")["mode"] == "tools"
+    assert len(runner.spawned) == 1 and not bridge._opening_desktop
+
+
+def test_refresh_uses_current_tunnel_and_preserves_chat_choice(host, monkeypatch):
+    bridge, runner, home = ready_host(host, monkeypatch, mode="full")
+    tools_gate_met(bridge)
+    bridge.paths.runtime = home / "run" / "pz-chatgpt-web"
+    tunnel = "tunnel_" + "a" * 32
+    config = bridge.paths.core_home / "config.json"
+    config.write_text(json.dumps({**bridge.upstream_config(), "tunnel": {"tunnelId": tunnel},
+                                  "useTemporaryChats": False}))
+    monkeypatch.setattr(bridge, "session_present", lambda profile: True)
+    seen = []
+    monkeypatch.setattr(bridge, "_reconfigure_upstream", lambda args: seen.append(args) or (0, "", ""))
+    assert bridge.refresh_models()["changed"]
+    assert seen[0][:3] == ["--full", "--tunnel-id", tunnel]
+    assert "--refresh-account-capabilities" in seen[0] and "--ordinary-chats" in seen[0]
+    monkeypatch.setattr(runner, "codex_processes", lambda home: [123])
+    with pytest.raises(BridgeError) as error:
+        bridge.refresh_models()
+    assert error.value.code == "codex-running" and len(seen) == 1
+
+
+def test_profile_never_silently_inherits_unrestricted_access(host, monkeypatch):
+    bridge, runner, _ = ready_host(host, monkeypatch)
+    live = bridge.paths.live_codex_home
+    live.mkdir(exist_ok=True)
+    (live / "config.toml").write_text('sandbox_mode = "danger-full-access"\napproval_policy = "never"\n')
+    assert bridge.apply_sandbox()["sandbox"] == "read-only"
+    assert bridge.sandbox_profile()["approval"] == "on-request"
+    project = bridge.sandbox_set("workspace")
+    assert project["effectiveSandbox"] == "workspace-write"
+    assert project["effectiveApproval"] == "on-request"
+    assert project["workspaceWrite"] == {"network_access": False, "writable_roots": [],
+                                         "exclude_tmpdir_env_var": True, "exclude_slash_tmp": True}
+    assert bridge.route_verify()["ok"]
+    assert bridge.sandbox_set("isolated")["effectiveSandbox"] == "read-only"
+    assert bridge.route_verify()["ok"]
+
+
+def test_early_desktop_crash_is_not_a_success(monkeypatch):
+    class Failed:
+        def wait(self, timeout):
+            return -5
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **kwargs: Failed())
+    with pytest.raises(BridgeError) as error:
+        Runner().spawn(["chatgpt"], {})
+    assert error.value.code == "desktop-start-failed"

@@ -144,8 +144,16 @@ class SecretServiceStore:
         api = self._api()
         try:
             service = api.Service.get_sync(api.ServiceFlags.NONE, None)
-            return list(service.search_sync(self._schema, {_ATTRIBUTE_NAME: reference},
-                                            api.SearchFlags.ALL, None) or []), service
+            attributes = {_ATTRIBUTE_NAME: reference}
+            items = list(service.search_sync(self._schema, attributes, api.SearchFlags.ALL, None) or [])
+            if not items:
+                # A locked GNOME collection can match the opaque handle but
+                # hide xdg:schema. Only discover a unique locked candidate.
+                # Secret reads and deletion still require the original schema.
+                matches = list(service.search_sync(None, attributes, api.SearchFlags.ALL, None) or [])
+                if len(matches) == 1 and matches[0].get_locked():
+                    items = matches
+            return items, service
         except Exception:
             raise SecretStoreUnavailable("Secret Service could not search credential") from None
 

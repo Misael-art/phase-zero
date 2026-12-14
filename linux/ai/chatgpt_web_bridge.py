@@ -49,6 +49,7 @@ Design rules enforced here, not only documented:
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import base64
 import datetime as dt
 import difflib
@@ -76,7 +77,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 
 # state.json schema. Bump whenever an older manager must stop mutating the
@@ -121,8 +122,8 @@ PIN: dict[str, Any] = {
 # Capabilities that stay off until real-account, clean-host (Arch and Windows),
 # permission, failure and rollback gates are proven outside this code.
 LOCKED_CAPABILITIES: dict[str, str] = {
-    "local-write": "Escrita local segue o sandbox do perfil: herdado do Codex normal por padrão "
-                   "(`sandbox inherit`) ou somente leitura (`sandbox isolated`).",
+    "local-write": "Escrita segue o perfil. Use `sandbox workspace` para editar o projeto "
+                   "ou `sandbox isolated` para somente leitura.",
     "upstream-autostart": "O autostart do próprio launcher fica bloqueado; iniciar no login "
                           "só pelo opt-in `autostart enable`, sempre pelo unit isolado.",
     "account-auto-switch": "Não há troca automática de conta ou modelo.",
@@ -221,7 +222,7 @@ OWNED_CONFIG = (
 )
 SANDBOX_MODES = ("read-only", "workspace-write", "danger-full-access")
 APPROVAL_POLICIES = ("on-request", "on-failure", "never")
-SANDBOX_PROFILES = ("inherit", "isolated")
+SANDBOX_PROFILES = ("inherit", "isolated", "workspace")
 SANDBOX_BLOCK_BEGIN = "# PhaseZero sandbox herdado do Codex normal (gerenciado)."
 SANDBOX_BLOCK_END = "# Fim do sandbox herdado."
 FORBIDDEN_CODEX_ARGS = (
@@ -264,7 +265,7 @@ DESKTOP_COMMAND = "codex-desktop"
 OFFICIAL_DESKTOP = Path("/usr/bin/chatgpt")
 OFFICIAL_DESKTOP_ROOT = Path("/usr/lib/chatgpt")
 # Linux builds whose separate Chromium and Codex profiles were verified.
-OFFICIAL_DESKTOP_VERSIONS = {"26.1120.41243-1"}
+OFFICIAL_DESKTOP_VERSIONS = {"26.1120.41243-1", "26.1209.41427-1"}
 WEB_OPT_IN = frozenset({"experimental", "unofficial", "unsigned",
                         "same-user-boundary", "no-quota-promise"})
 NOTIFY_TITLE = "ChatGPT Web no Codex"
@@ -866,6 +867,14 @@ class Runner:
         process = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                    start_new_session=True)
+        try:
+            code = process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            return process.pid
+        # Electron exits successfully after handing off to an existing window.
+        if code:
+            raise BridgeError(f"Desktop encerrou durante a abertura ({code}). "
+                              "Confira o launcher e tente novamente.", "desktop-start-failed")
         return process.pid
 
     def notify(self, title: str, body: str, critical: bool = False) -> bool:
@@ -920,11 +929,12 @@ class Runner:
                   "const ids=((p&&p.plugins)||[]).filter(x=>x.scope==='USER'&&x.connector_id)"
                   ".map(x=>x.connector_id);const out=[];"
                   "for(const id of ids){const c=await g('/backend-api/aip/connectors/'+id);"
-                  "if(!c||!c.tunnel_id)continue;"
+                  f"if(!c||c.tunnel_id!=={json.dumps(tunnel_id)})continue;"
                   "const l=((await g('/backend-api/aip/connectors/'+id+'/link'))||{}).link||{};"
                   "out.push({name:c.name,tunnelId:c.tunnel_id,authStatus:l.auth_status,"
                   "privacy:l.apps_privacy_control,actions:(l.actions||[]).length,"
-                  "readOnly:!!l.is_read_only});}"
+                  "readOnly:!!l.is_read_only});"
+                  "if(l.auth_status==='ACTIVE'&&(l.actions||[]).length&&!l.is_read_only)break;}"
                   "return {signedIn:true,listed:!!p,connectors:out};})()")
         try:
             port = int(devtools_file.read_text(encoding="utf-8").split()[0])
@@ -1188,6 +1198,22 @@ class Paths:
         return directory / asset["name"]
 
 
+def find_official_desktop(runner: Runner | None = None) -> str | None:
+    """Recognize the installed Arch build with verified profile isolation."""
+    try:
+        if (OFFICIAL_DESKTOP.resolve(strict=True) != OFFICIAL_DESKTOP_ROOT / "codex-launcher"
+                or not os.access(OFFICIAL_DESKTOP, os.X_OK)
+                or not os.access(OFFICIAL_DESKTOP_ROOT / "ChatGPT", os.X_OK)):
+            return None
+    except (OSError, RuntimeError):
+        return None
+    code, output, _ = (runner or Runner()).run(["/usr/bin/pacman", "-Q", "chatgpt-bin"], timeout=2)
+    package = output.strip().split()
+    if code == 0 and len(package) == 2 and package[0] == "chatgpt-bin" and package[1] in OFFICIAL_DESKTOP_VERSIONS:
+        return str(OFFICIAL_DESKTOP)
+    return None
+
+
 class Bridge:
     def __init__(self, env: dict[str, str] | None = None, runner: Runner | None = None,
                  secret_store: Any | None = None, clock: Callable[[], dt.datetime] = now) -> None:
@@ -1198,6 +1224,7 @@ class Bridge:
         self.clock = clock
         self.settle_seconds = float(self.env.get("PZ_CHATGPT_WEB_SETTLE_SECONDS",
                                                  LAUNCH_SETTLE_SECONDS))
+        self._opening_desktop = False
         self.poll_seconds = float(self.env.get("PZ_CHATGPT_WEB_POLL_SECONDS", 2))
 
     # ---- state -----------------------------------------------------------
@@ -2406,6 +2433,11 @@ class Bridge:
             if env.get(name):
                 command.append(f"--setenv={name}={env[name]}")
         command.append(str(self.paths.app / LAUNCHER_BINARY))
+        # Upstream keeps onboarding visible and falls back to a window without a tray.
+        if (self._opening_desktop and config.get("browserInteractionMode") == "automatic"
+                and self.session_present(self.paths.launcher_data) is True
+                and version_tuple(PIN["version"]) >= (6, 2, 2)):
+            command.append("--hidden")
         code, out, err = self.runner.run(command, env=env, timeout=30)
         if code != 0:
             raise BridgeError(f"launcher não iniciou: {(err or out).strip()[:300]}", "launch-failed")
@@ -2899,7 +2931,7 @@ class Bridge:
         sandbox = self.apply_sandbox()
         done("sandbox", f"{sandbox['sandbox']} / aprovação {sandbox['approval']} ("
              + ("herdado do Codex normal" if sandbox["profile"] == "inherit"
-                else "isolado, somente leitura") + ")")
+                else sandbox["source"]) + ")")
         if not self.route_verify()["ok"]:
             raise BridgeError("configuração do perfil tem mudanças inesperadas; rode `route verify`",
                               "config-drift")
@@ -3446,6 +3478,61 @@ class Bridge:
             return False
         return True
 
+    @contextmanager
+    def opening_profile(self) -> Iterator[None]:
+        """Serialize menu, account and recovery requests for this profile only."""
+        import fcntl
+
+        private_dir(self.paths.root)
+        with (self.paths.root / "open.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise BridgeError("Este perfil já está sendo preparado. Aguarde.", "opening") from None
+            yield
+
+    def open_profile(self, mode: str) -> dict[str, Any]:
+        with self.opening_profile():
+            self._opening_desktop = True
+            try:
+                return self._open_profile(mode)
+            finally:
+                self._opening_desktop = False
+
+    def _open_profile(self, mode: str) -> dict[str, Any]:
+        self.require_surface("desktop")
+        if mode == "web":
+            mode = self.default_desktop_mode()
+        if mode == "tools":
+            self.require_tools_ready(self.load_state(), need_broker=False)
+        if not (self.launcher_active() and self.runner.port_in_use(self.paths.port)
+                and self.route_status().get("active")):
+            self.runner.notify("Codex Web", "Preparando a conexão deste perfil…")
+            self.setup(login_wait=0)
+        if mode != "tools":
+            return self.desktop(mode)
+        if (self.upstream_config() or {}).get("mode") != "full" and not self.full_connected():
+            self.runner.notify(
+                NOTIFY_TITLE + " — ligando ferramentas",
+                "Conectando o Full no perfil dedicado (túnel e conector). Se o ChatGPT "
+                "pedir, ative o conector; a janela abre quando estiver pronto.")
+            self.tools_enable(connector_wait=SHORTCUT_CONNECTOR_WAIT_SECONDS)
+        # desktop() checks the live connector before spawning. Avoid doing the
+        # same network lookup twice or resetting Full during a slow startup.
+        deadline = time.monotonic() + 20
+        waiting = False
+        while True:
+            try:
+                return self.desktop(mode)
+            except BridgeError as error:
+                if (error.code not in {"tunnel-unavailable", "connector-unavailable"}
+                        or time.monotonic() >= deadline):
+                    raise
+                if not waiting:
+                    self.runner.notify("Codex Web", "Aguardando o túnel e o conector…")
+                    waiting = True
+                time.sleep(self.poll_seconds)
+
     def shortcut_run(self, mode: str) -> dict[str, Any]:
         """What a shortcut executes: no terminal, so every refusal becomes a notification."""
         label = "com ferramentas" if mode == "tools" else "janela"
@@ -3453,27 +3540,21 @@ class Bridge:
             if self.shortcuts_status()["state"] != "installed":
                 raise BridgeError("atalhos não estão instalados (ou foram alterados); rode "
                                   "`pz ai chatgpt-web shortcuts install`", "shortcuts-off")
-            self.require_surface("desktop")
-            if mode == "web":
-                mode = self.default_desktop_mode()
-            if mode == "tools":
-                # Account, key and plan gates still refuse; Web-only is what a click fixes.
-                self.require_tools_ready(self.load_state(), need_broker=False)
-            if not (self.launcher_active() and self.runner.port_in_use(self.paths.port)):
-                self.setup(login_wait=0)
-            if mode == "tools" and not self.full_connected():
-                self.runner.notify(
-                    NOTIFY_TITLE + " — ligando ferramentas",
-                    "Conectando o Full no perfil dedicado (túnel e conector). Se o ChatGPT "
-                    "pedir, ative o conector; a janela abre quando estiver pronto.")
-                self.tools_enable(connector_wait=SHORTCUT_CONNECTOR_WAIT_SECONDS)
-            return self.desktop(mode)
+            return self.open_profile(mode)
         except BridgeError as error:
             body = f"{error}" + {"shortcuts-off": ""}.get(error.code,
                                                          "\nRode: pz ai chatgpt-web setup")
             if error.code in {"tools-enable-failed", "tunnel-missing", "launcher-inactive"}:
                 body = (f"O Full não conectou: {error}\n"
                         "Confira túnel e conector: pz ai chatgpt-web tools check")
+            if error.code in {"opening", "login-required", "connector-unavailable", "tunnel-unavailable"}:
+                body = str(error)
+                if error.code != "opening":
+                    body += "\nAbra o launcher na bandeja, confira a conta e o conector e clique novamente."
+            if error.code in {"key-missing", "key-locked", "secret-store"}:
+                body = str(error)
+                if error.code == "key-missing":
+                    body += "\nEm Contas Codex, use Guardar chave do túnel neste perfil."
             if error.code == "tools-not-ready":
                 pending = self.tools_steps()["next"] or {}
                 body = ("O modo com ferramentas ainda não pode abrir.\n"
@@ -3872,13 +3953,18 @@ class Bridge:
     # ---- sandbox profile -------------------------------------------------
 
     def sandbox_profile(self) -> dict[str, Any]:
-        """Sandbox the dedicated profile uses: the normal Codex's (default) or read-only.
+        """Apply the Web profile without implicitly inheriting unrestricted access.
 
         `inherit` copies sandbox_mode, approval_policy and [sandbox_workspace_write]
         from the user's ~/.codex/config.toml, read only. The Codex home itself
         stays separate: sharing it would route the normal Codex through the bridge.
         """
-        choice = (self.load_state().get("sandbox") or {}).get("profile", "inherit")
+        choice = (self.load_state().get("sandbox") or {}).get("profile")
+        if choice == "workspace":
+            return {"profile": choice, "sandbox": "workspace-write", "approval": APPROVAL_POLICY,
+                    "workspaceWrite": {"network_access": False, "writable_roots": [],
+                                       "exclude_tmpdir_env_var": True, "exclude_slash_tmp": True},
+                    "source": "pasta do projeto"}
         if choice == "isolated":
             return {"profile": "isolated", "sandbox": "read-only", "approval": APPROVAL_POLICY,
                     "workspaceWrite": None, "source": "perfil dedicado"}
@@ -3889,6 +3975,9 @@ class Bridge:
             live = {}
         sandbox = live.get("sandbox_mode")
         approval = live.get("approval_policy")
+        if choice != "inherit" and (sandbox == "danger-full-access" or approval == "never"):
+            return {"profile": "isolated", "sandbox": "read-only", "approval": APPROVAL_POLICY,
+                    "workspaceWrite": None, "source": "perfil dedicado"}
         table = live.get("sandbox_workspace_write")
         return {"profile": "inherit",
                 "sandbox": sandbox if sandbox in SANDBOX_MODES else "read-only",
@@ -3936,7 +4025,7 @@ class Bridge:
         state = self.load_state()
         self.require_opt_in(state)
         if choice not in SANDBOX_PROFILES:
-            raise BridgeError("use `inherit` ou `isolated`", "usage")
+            raise BridgeError("use `workspace`, `inherit` ou `isolated`", "usage")
         state["sandbox"] = {"profile": choice, "at": iso(self.clock())}
         self.save_state(state)
         return self.sandbox_status(applied=True)
@@ -4097,8 +4186,21 @@ class Bridge:
         raise BridgeError("configuração do perfil vazia ou ilegível e sem snapshot íntegro para "
                           "restaurar; rode `pz ai chatgpt-web route verify`", "config-truncated")
 
+    def refresh_models(self) -> dict[str, Any]:
+        with self.opening_profile():
+            config = self.upstream_config() or {}
+            if config.get("mode") != "full" or config.get("browserInteractionMode") == "manual":
+                raise BridgeError("Conecte o Full automático antes de atualizar modelos.", "full-mode")
+            if self.runner.codex_processes(self.paths.codex_home):
+                raise BridgeError("Feche apenas o Codex Web desta conta e tente novamente.", "codex-running")
+            if not self.launcher_active():
+                self.launch()
+                self._wait(self.descriptor_ready, DESCRIPTOR_WAIT_SECONDS,
+                           "Launcher não respondeu.", "launcher-timeout")
+            return self.tools_enable(refresh=True)
+
     def tools_enable(self, tunnel_id: str | None = None, *, connector_wait: int = 0,
-                     connector_name_suffix: str | None = None) -> dict[str, Any]:
+                     connector_name_suffix: str | None = None, refresh: bool = False) -> dict[str, Any]:
         """Switch the isolated launcher to Full, verify tunnel and connector, or roll back.
 
         Preserve the profile's sandbox and keep both runtime key files on tmpfs.
@@ -4137,7 +4239,7 @@ class Bridge:
                               "launcher-inactive")
         config = self.upstream_config() or {}
         self.ensure_approval_safety(config)
-        if (config.get("mode") == "full" and config.get("tunnel", {}).get("tunnelId") == tunnel
+        if (not refresh and config.get("mode") == "full" and config.get("tunnel", {}).get("tunnelId") == tunnel
                 and self.tunnel_ready() is True and self.connector_status().get("ok") is True):
             if state.get("desiredMode") != "full":
                 state["desiredMode"] = "full"
@@ -4147,6 +4249,11 @@ class Bridge:
         backup = self._snapshot_configs("tools-enable")
         staged = self.key_stage_unchecked(state)
         args = ["--full", "--tunnel-id", tunnel, "--runtime-key-file", staged]
+        if refresh:
+            args.append("--refresh-account-capabilities")
+        ordinary = config.get("useTemporaryChats") is False
+        if ordinary:
+            args.append("--ordinary-chats")
         if connector_name_suffix:
             args += ["--connector-name-suffix", connector_name_suffix]
         try:
@@ -4160,6 +4267,8 @@ class Bridge:
         config = self.upstream_config() or {}
         if code != 0 or config.get("mode") != "full":
             problem = "setup upstream falhou: " + (err or out).strip()[-300:]
+        elif (config.get("useTemporaryChats") is False) != ordinary:
+            problem = "preferência de histórico alterada"
         elif config.get("autoApproveToolCalls"):
             problem = "upstream ligou aprovação automática"
         else:
@@ -4414,19 +4523,7 @@ class Bridge:
             raise BridgeError(f"conector: {connector.get('detail')}", "connector-unavailable")
 
     def official_desktop(self) -> str | None:
-        """Recognize the installed, validated Arch build without relinking its launcher."""
-        try:
-            if (OFFICIAL_DESKTOP.resolve(strict=True) != OFFICIAL_DESKTOP_ROOT / "codex-launcher"
-                    or not os.access(OFFICIAL_DESKTOP, os.X_OK)
-                    or not os.access(OFFICIAL_DESKTOP_ROOT / "ChatGPT", os.X_OK)):
-                return None
-        except (OSError, RuntimeError):
-            return None
-        code, output, _ = self.runner.run(["/usr/bin/pacman", "-Q", "chatgpt-bin"], timeout=2)
-        package = output.strip().split()
-        if code == 0 and len(package) == 2 and package[0] == "chatgpt-bin" and package[1] in OFFICIAL_DESKTOP_VERSIONS:
-            return str(OFFICIAL_DESKTOP)
-        return None
+        return find_official_desktop(self.runner)
 
     def desktop_runtime(self) -> tuple[str, str] | None:
         if official := self.official_desktop():
@@ -4537,10 +4634,13 @@ class Bridge:
              ["1. Faça login no Codex NESTA janela nova (só na primeira vez)."])
             + [f"{'1' if signed_in else '2'}. {pick}",
                "Os modelos Web usam sua conta ChatGPT, não a cota do Codex."]
-            + (["Com ferramentas: cada ação local pede sua aprovação. Nunca escolha aprovar "
-                "tudo nem acesso total no seletor de permissões."] if tools else [])
+            + (["Abra a pasta do projeto. Revise os pedidos de permissão do conector."] if tools else [])
             + [f"Sandbox deste perfil: {effective_sandbox}; aprovação: {effective_approval}."]
             + ["A outra janela do Codex continua no perfil normal."])
+        if labels and all("luna" in label.lower() for label in labels) and tools:
+            guidance.append("Só Luna no catálogo local. Em Contas Codex, use Atualizar modelos Web.")
+        if tools and (self.upstream_config() or {}).get("useTemporaryChats") is True:
+            guidance.append("Conversa temporária pode ocultar o conector. Confira em Testar ferramenta.")
         notified = self.runner.notify(
             NOTIFY_TITLE + (" — login necessário" if not signed_in else " — janela aberta"),
             "\n".join(guidance), critical=not signed_in)
@@ -4659,9 +4759,9 @@ def build_parser() -> argparse.ArgumentParser:
     autostart.add_argument("action", choices=("status", "enable", "disable", "run"))
     autostart.add_argument("--acknowledge-autostart", action="store_true")
     sandbox = sub.add_parser("sandbox", help="sandbox do perfil: herdado (padrão) ou isolado")
-    sandbox.add_argument("action", choices=("status", "inherit", "isolated"))
+    sandbox.add_argument("action", choices=("status", *SANDBOX_PROFILES))
     tools = sub.add_parser("tools", help="ferramentas pelo conector e sandbox do perfil")
-    tools.add_argument("action", choices=("status", "check", "enable", "disable", "test"))
+    tools.add_argument("action", choices=("status", "check", "enable", "disable", "test", "refresh-models"))
     tools.add_argument("--tunnel-id", help="túnel OpenAI (só na primeira ativação)")
     tools.add_argument("--connector-wait", type=int, default=0,
                        help="tempo em segundos para cadastrar o conector com o túnel ativo (até 300)")
@@ -4704,8 +4804,7 @@ def dispatch(bridge: Bridge, args: argparse.Namespace) -> Any:
     if command == "smoke":
         return bridge.smoke()
     if command == "desktop":
-        mode = bridge.default_desktop_mode() if args.mode == "auto" else args.mode
-        return bridge.desktop(mode)
+        return bridge.open_profile("web") if args.mode == "auto" else bridge.desktop(args.mode)
     if command == "shortcuts":
         if args.action == "install":
             return bridge.shortcuts_install(desktop_copy=not args.no_desktop_copy)
@@ -4758,6 +4857,8 @@ def dispatch(bridge: Bridge, args: argparse.Namespace) -> Any:
         return (bridge.sandbox_status(applied=True) if args.action == "status"
                 else bridge.sandbox_set(args.action))
     if command == "tools":
+        if args.action == "refresh-models":
+            return bridge.refresh_models()
         if args.action == "enable":
             return bridge.tools_enable(args.tunnel_id, connector_wait=args.connector_wait,
                                        connector_name_suffix=args.connector_name_suffix)
@@ -4874,7 +4975,7 @@ def render(command: str, result: dict[str, Any]) -> str:
     elif command == "sandbox":
         lines += [f"Sandbox do ChatGPT Web: {result['sandbox']} / aprovação {result['approval']}"
                   + (" (herdado do Codex normal)" if result["profile"] == "inherit"
-                     else " (isolado, somente leitura)"),
+                     else " (perfil dedicado)"),
                   f"  {mark(result['applied'])} aplicado em {result['codexHome']}/config.toml",
                   f"  origem: {result['source']}"]
         if result["profile"] == "inherit" and result["sandbox"] == "danger-full-access":
