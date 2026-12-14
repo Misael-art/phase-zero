@@ -69,7 +69,8 @@ class MainWindow(QMainWindow):
         self.by_id = {action.id: action for action in self.catalog}
         self.cat_meta = {row[0]: row for row in (DASHBOARD, *CATEGORIES)}
         self.runner = CommandRunner(root, self)
-        self.current_category = initial_category or DASHBOARD[0]
+        open_codex = initial_category == "Contas Codex"
+        self.current_category = "Contas e conexões" if open_codex else initial_category or DASHBOARD[0]
         self._product_origin_state = None
         self.pending_action: ActionSpec | None = None
         self.pending_value = ""
@@ -107,6 +108,9 @@ class MainWindow(QMainWindow):
         self._connect_runner()
         self._install_shortcuts()
         self.show_category(self.current_category)
+        if open_codex:
+            page = self.registry.page_for(self.current_category)
+            QTimer.singleShot(0, page.codex_profiles.focus_web_access)
 
     def _build_ui(self) -> None:
         shell = QFrame()

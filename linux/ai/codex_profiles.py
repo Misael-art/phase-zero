@@ -1057,9 +1057,10 @@ class CodexProfiles:
                         if key.startswith("XDG_")})
         script = "#!/bin/sh\nset -eu\n" + "".join(f"export {key}={shlex.quote(value)}\n" for key, value in exports.items())
         _write(wrapper, script + "exec " + shlex.join(
-            [str(launcher), "--category", "Contas e conexões"]) + "\n", 0o700)
+            [str(launcher), "--category", "Contas Codex"]) + "\n", 0o700)
         content = ("[Desktop Entry]\nType=Application\nName=PhaseZero — Contas Codex\n"
-                   "Comment=Gerenciar contas Codex Desktop, CLI e Web\n"
+                   "Comment=Gerenciar contas e permissões de edição do Codex Web\n"
+                   "Keywords=Codex Web;Permissões;Edição;Arquivos;\n"
                    f'Exec="{_desktop_exec_path(wrapper)}"\nIcon=system-users\n'
                    "Terminal=false\nCategories=Development;\nX-PhaseZero-Managed=codex-profiles\n")
         paths = []
@@ -1244,6 +1245,8 @@ def main(argv: list[str] | None = None) -> int:
                 "tunnel": "Confira o túnel na plataforma OpenAI e use Conectar Full.",
                 "connector": "Reconecte o conector ao túnel no ChatGPT e verifique de novo.",
             }
+            if next_step in {"tunnel", "connector"} and not bridge.launcher_active():
+                tips[next_step] = "Abra o Codex Web pelo atalho para iniciar a conexão desta conta."
             result = {"ok": proof["ok"] if proof else True,
                       "connectionReady": health["ready"], "executionVerified": bool(last_test.get("ok")),
                       "lastToolTestAt": last_test.get("at"),

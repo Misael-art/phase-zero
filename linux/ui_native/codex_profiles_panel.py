@@ -287,12 +287,8 @@ class CodexProfilesPanel(QWidget):
                        "Catálogo local ainda vazio")
             if models and all("luna" in model.lower() for model in models):
                 catalog = "Só Luna no catálogo local. Confira o login e atualize os modelos"
-            detail = f"{mode} · {catalog}.\nAbra uma tarefa na pasta do projeto e escolha um modelo (Web)."
+            detail = f"{mode} · {catalog}."
             if mode == "Full":
-                permission = {"read-only": "Somente leitura", "workspace-write": "Edição no projeto",
-                              "danger-full-access": "Acesso irrestrito"}.get(web.get("sandboxMode"))
-                if permission:
-                    detail += f" {permission}."
                 detail += (" Leitura confirmada no último teste." if checked.get("ok") else
                            " Último teste de leitura falhou." if checked else " Leitura ainda sem teste.")
                 if web.get("temporaryChats") is True:
@@ -311,6 +307,7 @@ class CodexProfilesPanel(QWidget):
         label.setTextFormat(Qt.TextFormat.PlainText)
         label.setWordWrap(True)
         layout.addWidget(label)
+        permissions = QGridLayout()
         grid = QGridLayout()
         settings = QWidget()
         settings_grid = QGridLayout(settings)
@@ -325,6 +322,9 @@ class CodexProfilesPanel(QWidget):
             button.setProperty("profileId", profile)
             button.setEnabled(enabled)
             button.clicked.connect(lambda: self._request(label, args, **options))
+            if name in {"codexProfileWebWrite", "codexProfileWebRead"}:
+                permissions.addWidget(button, 0, 1)
+                return
             target = settings_grid if web["configured"] and name not in everyday else grid
             position = target.count()
             target.addWidget(button, position // 2, position % 2)
@@ -359,13 +359,23 @@ class CodexProfilesPanel(QWidget):
                        (*tools, "--action", "refresh-models"), mutable=True, preview=connection,
                        guide="Feche o Codex Web desta conta. Depois da atualização, reabra pelo atalho.",
                        impact="Reinicia a conexão deste perfil e consulta os modelos disponíveis na conta.")
+            permission = {"read-only": "Somente leitura", "workspace-write": "Edição no projeto",
+                          "danger-full-access": "Acesso irrestrito"}.get(web.get("sandboxMode"), "A verificar")
+            access = QLabel(f"Acesso a arquivos<br><b>{permission}</b>")
+            access.setObjectName("codexProfileFileAccess")
+            access.setProperty("profileId", profile)
+            access.setWordWrap(True)
+            permissions.addWidget(access, 0, 0)
+            permissions.setColumnStretch(0, 1)
+            permissions.setColumnStretch(1, 1)
+            layout.addLayout(permissions)
             if web.get("sandboxMode") == "read-only":
                 action("Permitir edição no projeto", "codexProfileWebWrite",
                        (*tools, "--action", "workspace"), mutable=True, preview=connection,
                        impact="Feche o Codex Web desta conta. Permite gravar no projeto aberto, "
                               "com aprovação sob demanda e rede restrita.")
             else:
-                action("Restringir a leitura", "codexProfileWebRead",
+                action("Usar somente leitura", "codexProfileWebRead",
                        (*tools, "--action", "isolated"), mutable=True, preview=connection,
                        impact="Feche o Codex Web desta conta. Alterações passam a exigir autorização.")
             action("Registrar permissões", "codexProfileWebEligibility",
@@ -478,6 +488,27 @@ class CodexProfilesPanel(QWidget):
             self.refresh()
             if result.action_id == "ai.codex-profiles.add" and not result.preview:
                 QTimer.singleShot(0, self._focus_first_profile)
+
+    def focus_web_access(self):
+        """Jump to the first configured account, without opening a permissions prompt."""
+        access = self.findChild(QLabel, "codexProfileFileAccess")
+        target = access if access is not None else self.findChild(QLabel, "codexProfilesHeading")
+        if target is None:
+            return
+        parent = self.parentWidget()
+        while parent is not None:
+            if isinstance(parent, QScrollArea):
+                y = target.mapTo(parent.widget(), target.rect().topLeft()).y()
+                top = y
+                if access is not None:
+                    card = access.parentWidget()
+                    top = card.mapTo(parent.widget(), card.rect().topLeft()).y()
+                    # Retain the account identity whenever it fits above the controls.
+                    if y + access.height() + 60 > top + parent.viewport().height():
+                        top = y - min(110, parent.viewport().height() // 3)
+                parent.verticalScrollBar().setValue(max(0, top))
+                return
+            parent = parent.parentWidget()
 
     def _focus_first_profile(self):
         button = next((b for b in self.findChildren(QPushButton, 'codexProfileDesktop')
@@ -603,12 +634,12 @@ class CodexProfilesPanel(QWidget):
             border = self.palette().color(QPalette.WindowText).name()
             web_swatch.setStyleSheet(f"background: {WEB_COLORS[row['webColor']]}; border: 1px solid {border}; border-radius: 4px;")
             preference_line.addWidget(web_swatch)
-            web_badge = QLabel("Web")
+            web_badge = QLabel("Codex Web")
             preference_line.addWidget(web_badge)
             policy = QComboBox()
             policy.setObjectName("codexProfileWebPolicy")
             policy.setProperty("profileId", row["id"])
-            for label, value in (("Padrão do plano · Pro", "auto"),
+            for label, value in (("Automático · Pro e Pro Lite", "auto"),
                                  ("Habilitado nesta conta", "on"), ("Desabilitado nesta conta", "off")):
                 policy.addItem(label, value)
             policy.setCurrentIndex(policy.findData(access["preference"]))

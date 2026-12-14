@@ -2629,3 +2629,71 @@ def test_early_desktop_crash_is_not_a_success(monkeypatch):
     with pytest.raises(BridgeError) as error:
         Runner().spawn(["chatgpt"], {})
     assert error.value.code == "desktop-start-failed"
+
+
+def test_web_tray_mount_is_icon_only_and_never_receives_tokens(tmp_path, monkeypatch):
+    installed = tmp_path / "official.png"
+    installed.write_bytes(b"original")
+    monkeypatch.setattr(bridge_module, "OFFICIAL_TRAY_ICON", installed)
+    runner = Runner()
+    env = {"CODEX_ELECTRON_USER_DATA_PATH": str(tmp_path / "electron"),
+           "CODEX_HOME": str(tmp_path / "web"), "OPENAI_API_KEY": "must-not-forward"}
+    command = [str(bridge_module.OFFICIAL_DESKTOP), "--class=phasezero-codex-web"]
+    png = b"\x89PNG\r\n\x1a\nfixture"
+    calls = []
+    def run(args, **kwargs):
+        calls.append(args)
+        if "is-active" in args:
+            return 3, "", ""
+        return 0, "4321", ""
+    monkeypatch.setattr(runner, "run", run)
+    monkeypatch.setattr(bridge_module.time, "sleep", lambda _: None)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(a, 0, png))
+    assert runner._web_tray_desktop(command, env) == 4321
+    unit = calls[1]
+    assert unit[-2:] == command and "--setenv=CODEX_HOME" in unit
+    assert not any("OPENAI" in flag or "must-not-forward" in flag for flag in unit)
+    assert [a for a in unit if "Bind" in a] == [
+        f"--property=BindReadOnlyPaths={tmp_path / 'tray-web.png'}:{installed}"]
+    assert installed.read_bytes() == b"original"
+    assert (tmp_path / "tray-web.png").read_bytes() == png
+
+
+def test_web_tray_falls_back_for_other_desktops_and_missing_renderer(tmp_path, monkeypatch):
+    installed = tmp_path / "official.png"
+    installed.write_bytes(b"original")
+    monkeypatch.setattr(bridge_module, "OFFICIAL_TRAY_ICON", installed)
+    runner = Runner()
+    monkeypatch.setattr(runner, "run", lambda *a, **kw: (3, "", ""))
+    def missing(*a, **kw):
+        raise FileNotFoundError
+    monkeypatch.setattr(subprocess, "run", missing)
+    env = {"CODEX_ELECTRON_USER_DATA_PATH": str(tmp_path / "electron")}
+    assert runner._web_tray_desktop(["/usr/bin/codex-desktop"], env) is None
+    assert runner._web_tray_desktop([str(bridge_module.OFFICIAL_DESKTOP)], env) is None
+    assert installed.read_bytes() == b"original" and not (tmp_path / "tray-web.png").exists()
+
+
+def test_restricted_session_still_launches_web_desktop(tmp_path, monkeypatch):
+    installed = tmp_path / "official.png"
+    installed.write_bytes(b"original")
+    monkeypatch.setattr(bridge_module, "OFFICIAL_TRAY_ICON", installed)
+    runner = Runner()
+    command = [str(bridge_module.OFFICIAL_DESKTOP), "--class=phasezero-codex-web"]
+    env = {"CODEX_ELECTRON_USER_DATA_PATH": str(tmp_path / "electron")}
+
+    def denied(*args, **kwargs):
+        raise PermissionError
+
+    class Desktop:
+        pid = 4321
+
+        def __init__(self, args, **kwargs):
+            assert args == command and kwargs["env"] == env
+
+        def wait(self, timeout):
+            raise subprocess.TimeoutExpired(command, timeout)
+
+    monkeypatch.setattr(runner, "run", denied)
+    monkeypatch.setattr(subprocess, "Popen", Desktop)
+    assert runner.spawn(command, env) == 4321

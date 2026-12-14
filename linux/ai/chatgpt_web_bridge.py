@@ -264,6 +264,7 @@ LOGIN_WAIT_SECONDS = 300
 DESKTOP_COMMAND = "codex-desktop"
 OFFICIAL_DESKTOP = Path("/usr/bin/chatgpt")
 OFFICIAL_DESKTOP_ROOT = Path("/usr/lib/chatgpt")
+OFFICIAL_TRAY_ICON = OFFICIAL_DESKTOP_ROOT / "resources/icon-chatgpt.png"
 # Linux builds whose separate Chromium and Codex profiles were verified.
 OFFICIAL_DESKTOP_VERSIONS = {"26.1120.41243-1", "26.1209.41427-1"}
 WEB_OPT_IN = frozenset({"experimental", "unofficial", "unsigned",
@@ -862,8 +863,58 @@ class Runner:
             raise BridgeError("resposta grande demais", "update-check-failed")
         return data.decode("utf-8")
 
+    def _web_tray_desktop(self, args: list[str], env: dict[str, str]) -> int | None:
+        """Give the verified Linux Desktop its own icon in a private mount namespace.
+
+        A warm launch must still reach Electron's normal single-instance handler.
+        A missing renderer or an unavailable mount is cosmetic, never a login gate.
+        """
+        if (args[0] != str(OFFICIAL_DESKTOP) or not OFFICIAL_TRAY_ICON.is_file()
+                or OFFICIAL_TRAY_ICON.is_symlink() or not env.get("CODEX_ELECTRON_USER_DATA_PATH")):
+            return None
+        base = Path(env["CODEX_ELECTRON_USER_DATA_PATH"]).parent
+        icon = base / "tray-web.png"
+        if not icon.is_absolute() or any(ch.isspace() or ch in ':%"\\' for ch in str(icon)):
+            return None
+        unit = "pz-web-desktop-" + sha256_bytes(os.fsencode(base))[:16] + ".service"
+        if self.run(["systemctl", "--user", "is-active", "--quiet", unit], timeout=3)[0] == 0:
+            return None
+        try:
+            rendered = subprocess.run(
+                ["/usr/bin/rsvg-convert", "--width=128", "--height=128", "--format=png"],
+                input=SHORTCUT_ICON_SVG.encode(), capture_output=True, timeout=4, check=False)
+            if rendered.returncode or not rendered.stdout.startswith(b"\x89PNG\r\n\x1a\n"):
+                return None
+            atomic_write(icon, rendered.stdout)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        command = ["/usr/bin/systemd-run", "--user", "--quiet", "--collect", "--service-type=exec",
+                   "--unit=" + unit, "--expand-environment=no",
+                   f"--property=BindReadOnlyPaths={icon}:{OFFICIAL_TRAY_ICON}",
+                   "--property=StandardOutput=null", "--property=StandardError=null"]
+        # Forward only the selected profile and desktop session. No tokens in argv.
+        for name in ("CODEX_HOME", "CODEX_ELECTRON_USER_DATA_PATH", "XDG_CONFIG_HOME",
+                     "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR",
+                     "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_SESSION_TYPE",
+                     "XDG_CURRENT_DESKTOP", "PATH", "LANG"):
+            if env.get(name):
+                command.append("--setenv=" + name)
+        code, _, _ = self.run([*command, "--", *args], env=env, timeout=10)
+        if code:
+            return None
+        time.sleep(2)
+        code, out, _ = self.run(["systemctl", "--user", "show", "--property=MainPID",
+                                 "--value", unit], timeout=3)
+        return int(out.strip()) if not code and out.strip().isdigit() and int(out) > 1 else None
+
     def spawn(self, args: list[str], env: dict[str, str]) -> int:
         """Start a detached GUI process; returns its PID."""
+        try:
+            if pid := self._web_tray_desktop(args, env):
+                return pid
+        except OSError:
+            # The user service manager may be inaccessible in a restricted session.
+            pass
         process = subprocess.Popen(args, env=env, stdin=subprocess.DEVNULL,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                    start_new_session=True)
