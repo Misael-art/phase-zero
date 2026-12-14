@@ -1,5 +1,37 @@
 # Continuidade PhaseZero em host limpo — 2026-10-24
 
+## Codex Web no Deck — edição e bandeja, 2026-12-14
+
+Incremento `1c3b47a` após reconciliação `1acce8e` com `6105600` no PR
+#132. Esta validação substitui as pendências de escrita e localização da
+opção no registro abaixo. Em BigLinux KDE, o atalho PhaseZero — Contas
+Codex abre Acesso a arquivos no checkout. A instalação anterior do painel
+não tinha a opção. Com o Web fechado, foi aplicado
+`linux/pz ai codex-profiles --redacted web-tools current --action workspace`.
+O perfil Web ficou com edição no projeto, aprovação sob demanda e rede
+restrita para os comandos. Para reverter, feche o Web e use Usar somente
+leitura. Recrie o atalho com `linux/pz ai codex-profiles install-panel-shortcut`.
+
+Abertura pelo atalho Web com Full, perfil principal indicado como Pro Lite
+e oito modelos no catálogo local. Uma mensagem autorizada ao GPT-6.2 Sol
+(Web) executou cópia e leitura no host. Conteúdo aleatório conferido no
+arquivo e na resposta, pasta temporária removida. KDE StatusNotifierItem
+confirmou laranja na janela Web e branco no Desktop nativo. O serviço do
+túnel conserva o ícone preto. Montagem somente leitura do ícone por processo,
+com abertura normal se indisponível. Recurso original e configuração nativa
+preservados.
+
+Fôlego, um job, estimativas de RAM/disco em MiB de 2700/512 para abertura,
+1200/512 para escrita e 950/400 para pytest. Qt offscreen em 1120 × 720 e
+1280 × 800. A expectativa de navegação agora inclui Antigravity somente
+quando IA & Dev abre. Após SIGSEGV na saída de um lote, o teste descarta
+as janelas antes de encerrar Qt. Reexecução com fontes do incremento em
+montagens de leitura, 220 testes aprovados e saída 0 em ponte, perfis,
+painel, cofre, contas e Grok. Alterações locais de OpenCode fora do lote.
+RTK ausente. O SHA remoto anterior tinha 8 falhas em 38 checks. Conferir
+CI do novo SHA. Permanecem sem validação real uma segunda conta Full,
+login após reinício e atualização do catálogo. PR em rascunho, sem release.
+
 ## Codex Web Full no Deck — 2026-12-14
 
 Incremento `bddc0e5`, BigLinux KDE, runtime 6.2.2, chatgpt-bin
