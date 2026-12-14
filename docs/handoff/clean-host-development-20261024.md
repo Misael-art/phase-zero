@@ -1,5 +1,37 @@
 # Continuidade PhaseZero em host limpo — 2026-10-24
 
+## Codex Web Full no Deck — 2026-12-14
+
+Incremento `bddc0e5`, BigLinux KDE, runtime 6.2.2, chatgpt-bin
+26.1209.41427-1. O perfil principal indicava Pro Lite e oito modelos Web
+no cache. Não houve troca de conta. O launcher estava parado e o menu
+usava uma cópia anterior ao suporte do Desktop instalado. O GNOME Keyring
+bloqueado escondia a chave na busca com schema. A descoberta por referência
+opaca encontrou um único item bloqueado. Após desbloqueio nativo, leitura
+e exclusão continuam restritas ao schema. Um perfil antigo apontava para
+uma fixture. O painel agora isola a falha desse perfil e preserva os dados.
+
+Atalhos atualizados com `linux/pz ai chatgpt-web shortcuts install` e
+`linux/pz ai codex-profiles install-panel-shortcut`. O segundo usa o checkout.
+O primeiro lançamento do Desktop dentro do Fôlego terminou anormalmente.
+Abertura normal funcional, launcher na bandeja, classe Web própria e mesma
+janela em dois acionamentos seguintes. SHA-256 da configuração nativa
+inalterado. A preparação herdou permissões irrestritas antes da correção.
+`linux/pz ai chatgpt-web sandbox isolated` restaurou read-only/on-request.
+Para editar, feche o Desktop Web e use Permitir edição no projeto em
+Configuração e manutenção. Se só houver Luna, confira o login e use
+Atualizar modelos Web. Atualização mantém a escolha de histórico do perfil.
+
+Fôlego com um job, 1000 MiB de RAM e 400 MiB de disco para pytest,
+2304/512 MiB para integração. 199 testes passaram no checkout, incluindo
+ponte, perfis, painel e cofre. Qt offscreen a 850 × 660 mostrou quatro
+ações principais. `tools check` pronto e uma leitura autorizada via
+`tools test --acknowledge-turn` com toolObserved e saída zero. Pendentes
+escrita real, outra conta com Full, novo login após reinício e atualização
+real de catálogo. RTK ausente. Branch codex/clean-host-dev-bootstrap
+divergente de 6105600, PR #132 com falhas anteriores. Reconciliar antes
+de publicar, preservando alterações independentes e o índice existente.
+
 ## Computador do Dot em Codex e Codex Web — 2026-12-08
 
 Base `066f371`. A seção **Dot · Computador na nuvem** está em
