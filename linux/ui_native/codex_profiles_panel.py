@@ -264,6 +264,64 @@ class CodexProfilesPanel(QWidget):
         )
         self.action_requested.emit(action)
 
+    def _compare_activity(self, profile):
+        from datetime import datetime
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Atividade local deste perfil")
+        layout = QVBoxLayout(dialog)
+        note = QLabel("Deixe esta janela aberta. Depois de usar o Codex, atualize para ver quantas "
+                      "conversas registraram novos tokens neste computador. A cota da conta é agregada "
+                      "e pode incluir outros dispositivos.")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        summary = QLabel()
+        summary.setObjectName("codexActivitySummary")
+        summary.setTextFormat(Qt.PlainText)
+        summary.setWordWrap(True)
+        layout.addWidget(summary)
+        result = {}
+        for name in ("Codex instalado", "Codex Web"):
+            label = QLabel()
+            label.setTextFormat(Qt.PlainText)
+            label.setWordWrap(True)
+            layout.addWidget(label)
+            result[name] = label
+        buttons = QDialogButtonBox()
+        update = buttons.addButton("Atualizar", QDialogButtonBox.ActionRole)
+        update.setObjectName("codexActivityUpdate")
+        buttons.addButton("Fechar", QDialogButtonBox.RejectRole)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        baseline = {}
+        start = datetime.now().strftime("%H:%M:%S")
+
+        def measure():
+            try:
+                current = self.manager.local_activity(profile)
+            except (ProfileError, OSError):
+                current = {}
+            end = datetime.now().strftime("%H:%M:%S")
+            summary.setText(f"Desde {start} · leitura às {end}")
+            for name, label in result.items():
+                counts = current.get(name)
+                if counts is None:
+                    text = "contadores indisponíveis"
+                elif name not in baseline:
+                    baseline[name] = counts
+                    text = f"medição iniciada às {end}"
+                else:
+                    previous = baseline[name]
+                    active = sum(n > previous.get(key, 0) for key, n in counts.items())
+                    text = "1 conversa com atividade" if active == 1 else f"{active} conversas com atividade"
+                label.setText(f"{name} · {text}")
+
+        update.clicked.connect(measure)
+        measure()
+        dialog.resize(450, dialog.sizeHint().height())
+        dialog.exec()
+        dialog.deleteLater()
+
     def _web_actions(self, layout, row, desktop_installed):
         web = row["web"]
         if web.get("stateUnreadable"):
@@ -293,6 +351,8 @@ class CodexProfilesPanel(QWidget):
                            " Último teste de leitura falhou." if checked else " Leitura ainda sem teste.")
                 if web.get("temporaryChats") is True:
                     detail += " Conversas temporárias podem ocultar o conector."
+            if web.get("lastWebDelivery"):
+                detail += "\n" + web["lastWebDelivery"]
         else:
             detail = f"{mode} · AppImage {plan['version']}. " + (
                 "Pacote local disponível para conferência." if web["packageAvailable"] else
@@ -425,6 +485,12 @@ class CodexProfilesPanel(QWidget):
                        impact="Atualiza o runtime compartilhado. Feche o Codex do perfil Web antes de continuar.",
                        timeout=600)
         layout.addLayout(grid)
+        if web["configured"]:
+            compare = QPushButton("Comparar atividade")
+            compare.setObjectName("codexCompareActivity")
+            compare.setProperty("profileId", profile)
+            compare.clicked.connect(lambda: self._compare_activity(profile))
+            layout.addWidget(compare)
         if settings_grid.count():
             toggle = QPushButton("Configuração e manutenção ▾")
             toggle.setObjectName("codexProfileWebSettings")

@@ -259,3 +259,45 @@ def test_web_model_recovery_targets_only_selected_profile(panel):
     assert toggle.isChecked()
     widget.findChild(QPushButton, "codexProfileWebRead").click()
     assert actions[-1].args[-4:] == ("web-tools", a["id"], "--action", "isolated")
+
+
+def test_web_activity_comparison_reads_only_selected_profile_on_demand(panel):
+    import sqlite3
+    from contextlib import closing
+
+    widget, manager, a, b, app = panel
+    manager.set_web_policy(a["id"], "on")
+    bridge = manager.bridge(a)
+    bridge.opt_in({"experimental", "unofficial", "unsigned", "same-user-boundary", "no-quota-promise"})
+    bridge.paths.core_home.mkdir(exist_ok=True)
+    (bridge.paths.core_home / "config.json").write_text('{"mode":"full"}')
+    native = manager.native_home(a) / "state_5.sqlite"
+    web = bridge.paths.codex_home / "state_5.sqlite"
+    assert manager.local_activity(a["id"])["Codex Web"] is None
+    assert not web.exists()
+    for path in (native, web):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(path, isolation_level=None)) as conn:
+            conn.execute("CREATE TABLE threads(id TEXT PRIMARY KEY, tokens_used INTEGER)")
+            conn.execute("INSERT INTO threads VALUES ('private-id', 5)")
+    assert manager.local_activity(b["id"])["Codex instalado"] is None
+    widget.refresh()
+    app.sendPostedEvents(None, QEvent.DeferredDelete)
+    observed = []
+
+    def compare(dialog):
+        with closing(sqlite3.connect(native, isolation_level=None)) as conn:
+            conn.execute("UPDATE threads SET tokens_used = 9")
+            conn.execute("INSERT INTO threads VALUES ('another-id', 4)")
+        dialog.findChild(QPushButton, "codexActivityUpdate").click()
+        observed.extend(label.text() for label in dialog.findChildren(QLabel))
+        return 0
+
+    with patch.object(QDialog, "exec", compare):
+        widget.findChild(QPushButton, "codexCompareActivity").click()
+    assert "Codex instalado · 2 conversas com atividade" in observed
+    assert "Codex Web · 0 conversas com atividade" in observed
+    assert "private-id" not in " ".join(observed)
+    web.unlink()
+    web.symlink_to(native)
+    assert manager.local_activity(a["id"])["Codex Web"] is None

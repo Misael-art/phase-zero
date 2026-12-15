@@ -510,12 +510,94 @@ def test_official_desktop_uses_only_dedicated_web_storage(host, monkeypatch):
     args, env = runner.spawned[0]
     base = bridge.paths.root / "desktop"
     assert args == ["/usr/bin/chatgpt", f"--user-data-dir={base / 'electron'}",
-                    "--class=phasezero-codex-web"]
+                    "--class=phasezero-codex-web", "codex://threads/new?mode=codex"]
     assert env["CODEX_HOME"] == str(bridge.paths.codex_home)
     assert env["CODEX_ELECTRON_USER_DATA_PATH"] == str(base / "electron")
     assert env["XDG_CONFIG_HOME"] == str(base / "config")
     assert env["XDG_STATE_HOME"] == str(base / "state")
     assert "OPENAI_BASE_URL" not in env
+
+
+def test_desktop_shortcut_restores_web_only_in_the_dedicated_profile(host, monkeypatch):
+    bridge, runner, _ = ready_host(host, monkeypatch)
+    monkeypatch.setattr(bridge, "official_desktop", lambda: "/usr/bin/chatgpt")
+    path = bridge.paths.codex_config
+    previous = 'model = "gpt-6.3-astra" # local\n' + path.read_text() + '\n[other]\nmodel = "unchanged"\n'
+    path.write_text(previous)
+    models = [*MODELS_CACHE["models"], {"slug": "chatgpt-web/gpt-6.2-sol",
+              "display_name": "GPT-6.2 Sol (Web)", "visibility": "list"}]
+    (path.parent / "models_cache.json").write_text(json.dumps({"models": models}))
+    result = bridge.desktop()
+    assert result["model"] == "chatgpt-web/gpt-6.2-sol"
+    assert path.read_text() == previous.replace("gpt-6.3-astra", result["model"])
+    assert next(bridge.paths.journal.glob("before-model-*")).read_text() == previous
+    assert "GPT-6.2 Sol (Web)" in runner.notifications[-1][1]
+    assert "não a cota do Codex" not in runner.notifications[-1][1]
+    assert runner.spawned[-1][0][-1] == "codex://threads/new?mode=codex"
+    selected = previous.replace("gpt-6.3-astra", "chatgpt-web/gpt-6-sol")
+    path.write_text(selected)
+    assert bridge.desktop()["model"] == "chatgpt-web/gpt-6-sol"
+    assert path.read_text() == selected
+    path.write_text(selected.replace("chatgpt-web/gpt-6-sol", "chatgpt-web/retired"))
+    assert bridge.desktop()["model"] == "chatgpt-web/gpt-6.2-sol"
+
+
+def test_last_delivery_distinguishes_connector_from_actual_send(host):
+    bridge, _, _ = host
+    folder = bridge.paths.core_home / "diagnostics/browser-turns/abc123456789-abcd1234"
+    folder.mkdir(parents=True)
+    (folder / "01-connector-selected.json").touch()
+    (folder / "02-turn-failed.json").touch()
+    assert "sem confirmação" in bridge.last_web_delivery()
+    (folder / "02-turn-failed.json").unlink()
+    (folder / "02-send-accepted.json").write_text("private")
+    (folder / "03-turn-completed.json").touch()
+    result = bridge.last_web_delivery()
+    assert "com o conector" in result and "resposta concluída" in result
+    assert "private" not in result and folder.name not in result
+    later = folder.parent / "001122334455-abcdef01"
+    later.mkdir()
+    (later / "01-turn-failed.json").touch()
+    os.utime(folder, (10, 10))
+    result = bridge.last_web_delivery()
+    assert "resposta concluída" in result and "falha sem confirmação" in result
+    assert result.index("Último envio") < result.index("Última tentativa")
+
+
+def test_desktop_picker_refuses_unknown_helper_and_protects_the_original(host, monkeypatch):
+    bridge, _, _ = host
+    monkeypatch.setitem(bridge_module.PIN, "version", "6.2.2")
+    helper = bridge.paths.core_home / "versions/6.2.2-linux-x64/app/browser-helper.cjs"
+    assert bridge.picker_mounts() == []
+    helper.parent.mkdir(parents=True)
+    helper.write_bytes(b"unexpected")
+    with pytest.raises(BridgeError) as error:
+        bridge.picker_mounts()
+    assert error.value.code == "picker-version"
+    source = ('function sr(e){let t=e.normalize("NFKC");'
+              'o=n==="即时"?"instant":n==="高"?"high":n;return{version:r[1]}'
+              'await o?.("effort-slider-visible");'
+              'finally{await e.keyboard.press("Escape")}if(e.url()!==t.selection.url').encode()
+    original = bridge_module.sha256_bytes(source)
+    manifest = json.dumps({"files": [{"path": "app/browser-helper.cjs", "size": len(source),
+                                       "sha256": original}]}).encode()
+    for root in (helper.parent.parent, bridge.paths.app / "resources/runtime"):
+        (root / "app").mkdir(parents=True, exist_ok=True)
+        (root / "app/browser-helper.cjs").write_bytes(source)
+        (root / "manifest.json").write_bytes(manifest)
+    monkeypatch.setattr(bridge_module, "PICKER_HELPER_SHA256", original)
+    monkeypatch.setattr(bridge_module, "PICKER_MANIFEST_SHA256", bridge_module.sha256_bytes(manifest))
+    target = bridge.paths.root / "picker-6.2.2.cjs"
+    mounts = bridge.picker_mounts()
+    assert len(mounts) == 4 and f"BindReadOnlyPaths={target}:{helper}" in mounts
+    variant = json.loads(target.with_suffix(".json").read_text())
+    assert variant["files"][0]["sha256"] == bridge_module.sha256_file(target) != original
+    assert (helper.parent.parent / "manifest.json").read_bytes() == manifest
+    assert helper.read_bytes() == source
+    assert 'data-merged-picker="true"' in target.read_text()
+    assert 'uiEffortIndex:u' in target.read_text()
+    assert 'Date.now()+800' in target.read_text()
+    assert 'if(e.url()!==t.selection.url' in target.read_text()
 
 
 def test_profile_policy_tolerates_desktop_housekeeping_but_not_contract_breaks(host, monkeypatch):

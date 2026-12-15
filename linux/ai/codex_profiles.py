@@ -629,6 +629,32 @@ class CodexProfiles:
             env['PZ_CHATGPT_WEB_ACCOUNT_COLOR'] = WEB_COLORS[web_color]
         return Bridge(env=env)
 
+    def local_activity(self, profile_id: str) -> dict[str, dict[str, int] | None]:
+        """Local counters only, sampled on demand. Never export them to the CLI."""
+        import sqlite3
+        from contextlib import closing
+
+        def sample(home: Path) -> dict[str, int] | None:
+            db = home / "state_5.sqlite"
+            try:
+                if (db.resolve() != db or not db.is_file()
+                        or any(Path(str(db) + suffix).is_symlink() for suffix in ("-wal", "-shm", "-journal"))):
+                    return None
+                with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.05)) as conn:
+                    conn.execute("PRAGMA trusted_schema=OFF")
+                    # Never compare truncated lists. A thread outside the first
+                    # sample would appear to consume its entire history.
+                    rows = conn.execute("SELECT id, tokens_used FROM threads LIMIT 5001").fetchall()
+                    if len(rows) > 5000 or any(not isinstance(n, int) or n < 0 for _, n in rows):
+                        return None
+                    return dict(rows)
+            except (OSError, RuntimeError, sqlite3.Error, ValueError):
+                return None
+
+        row = self.get(profile_id)
+        return {"Codex instalado": sample(self.native_home(row)),
+                "Codex Web": sample(self.bridge(row).paths.codex_home)}
+
     def web_snapshot(self, row: dict) -> dict:
         from linux.ai.chatgpt_web_bridge import BridgeError, DEFAULT_WEB_MODE
         bridge = self.bridge(row)
@@ -651,6 +677,7 @@ class CodexProfiles:
                 "downloadAvailable": bool(version and bridge.downloaded_appimage(bridge.asset())),
                 "packageAvailable": package["state"] == "present-unchecked" or reusable,
                 "visibleModels": bridge.visible_web_models(),
+                "lastWebDelivery": bridge.last_web_delivery(),
                 "temporaryChats": config.get("useTemporaryChats"),
                 "sandboxMode": bridge.sandbox_status()["effectiveSandbox"],
                 "package": version, "lastToolTest": bridge.last_tool_test(state)}
@@ -1254,7 +1281,8 @@ def main(argv: list[str] | None = None) -> int:
                       "nextStep": next_step or ("bridge" if not health["ready"] else None),
                       "sandbox": {"mode": sandbox["effectiveSandbox"], "approval": sandbox["effectiveApproval"],
                                   "applied": sandbox["applied"]},
-                      "guidance": ("Abra Full ou teste uma leitura de ferramenta." if health["ready"] else
+                      "lastWebDelivery": bridge.last_web_delivery(),
+                      "guidance": ("Túnel Full e conector disponíveis. Confira (Web) no modo Codex." if health["ready"] else
                                    tips.get(next_step, "Retome Preparar / login Web para reparar a rota."))}
         elif args.command == "shortcuts":
             result = manager.shortcuts(args.id)
@@ -1335,7 +1363,7 @@ def main(argv: list[str] | None = None) -> int:
                        'accounts', 'organized', 'hiddenDuplicates', 'visibleLaunchersPerActiveAccount',
                        'primaryFirst', 'preservesApplicationsAndSessions',
                        'connectionReady', 'executionVerified', 'lastToolTestAt', 'sandbox',
-                       'checks', 'nextStep', 'guidance') if key in result}
+                       'checks', 'nextStep', 'guidance', 'lastWebDelivery') if key in result}
             if 'runtimeRemaining' in result:
                 summary['runtimeRemainingCount'] = len(result['runtimeRemaining'])
             result = {"ok": result.get('ok', True), "operation": args.command,

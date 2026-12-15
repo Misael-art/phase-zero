@@ -265,6 +265,9 @@ DESKTOP_COMMAND = "codex-desktop"
 OFFICIAL_DESKTOP = Path("/usr/bin/chatgpt")
 OFFICIAL_DESKTOP_ROOT = Path("/usr/lib/chatgpt")
 OFFICIAL_TRAY_ICON = OFFICIAL_DESKTOP_ROOT / "resources/icon-chatgpt.png"
+# The unified desktop also has ChatGPT Work, whose picker ignores Codex's catalog.
+# Pass this directly to the isolated process, never to the system URL handler.
+CODEX_NEW_TASK = "codex://threads/new?mode=codex"
 # Linux builds whose separate Chromium and Codex profiles were verified.
 OFFICIAL_DESKTOP_VERSIONS = {"26.1120.41243-1", "26.1209.41427-1"}
 WEB_OPT_IN = frozenset({"experimental", "unofficial", "unsigned",
@@ -777,6 +780,51 @@ COMPOSER_COMPAT_SCRIPT = (
     "window.__pzComposerCompat.observe(document.documentElement,{childList:true,subtree:true});}"
     "return n;})()")
 DOM_COMPAT_INTERVAL = 1.5
+
+# 6.2.2 predates the merged ChatGPT picker. Its Sol slider starts at Medium
+# instead of Instant. Adapt only this known helper, retaining the upstream
+# model, availability, effort and pre-submit checks. Never edit the installation.
+PICKER_HELPER_SHA256 = "fe981003ae13b76c65ee297742147dc671380c1e1cc2381ff41883a987c1d536"
+PICKER_MANIFEST_SHA256 = "bcbcea9b6bd433c560c250662b6ee89e737fa01deef20cad828e9d425658ed02"
+
+
+def adapt_picker_helper(source: bytes) -> bytes:
+    if sha256_bytes(source) != PICKER_HELPER_SHA256:
+        raise BridgeError("Adaptador de seleção Web desconhecido. Instalação preservada.",
+                          "picker-version")
+    changes = (
+        # Merged headers repeat the whole family ("6.2 Sol 6.2 Sol Alta").
+        # Collapse identical prefixes only, never conflicting model names.
+        ('function sr(e){let t=e.normalize("NFKC")',
+         'function sr(e){let t=e.normalize("NFKC")'
+         r'.replace(/^((?:GPT[-\s]?)?6\.2\s+Sol)\s+\1\s+/iu,"$1 ")'),
+        ('o=n==="即时"?"instant":',
+         'o=({"média":"medium","médio":"medium","alta":"high","alto":"high",'
+         '"extra alta":"extra high","extra alto":"extra high"}[n.toLowerCase()])??'
+         '(n==="即时"?"instant":'),
+        ('n==="高"?"high":n;return{version:r[1]', 'n==="高"?"high":n);return{version:r[1]'),
+        ('await o?.("effort-slider-visible")',
+         'if(s==="6.2"&&await m.evaluate(el=>el.closest(\'[data-merged-picker="true"]\')!==null'
+         '&&el.getAttribute("aria-valuemin")==="0"&&el.getAttribute("aria-valuemax")==="3")){'
+         'if(!["medium","high","xhigh","max"].includes(a.effort))throw ut(s);'
+         'u={medium:0,high:1,xhigh:2,max:3}[a.effort];a={...a,uiEffortIndex:u}}'
+         'await o?.("effort-slider-visible")'),
+        # After Escape the old title and the selected label briefly coexist.
+        # Wait for the animation before the unchanged final pre-submit checks.
+        ('finally{await e.keyboard.press("Escape")}if(e.url()!==t.selection.url',
+         'finally{await e.keyboard.press("Escape")}'
+         'for(let end=Date.now()+800;Date.now()<end&&e.url()===t.selection.url;){'
+         'if(await i.getAttribute("aria-expanded")==="false"&&'
+         '(await i.innerText()).trim()===t.selection.label)break;'
+         'await new Promise(done=>setTimeout(done,40))}'
+         'if(e.url()!==t.selection.url'),
+    )
+    text = source.decode()
+    for before, after in changes:
+        if text.count(before) != 1:
+            raise BridgeError("Seletor Web incompatível. Instalação preservada.", "picker-version")
+        text = text.replace(before, after)
+    return text.encode()
 
 
 def chatgpt_page_targets(devtools_file: Path) -> list[str]:
@@ -2370,6 +2418,44 @@ class Bridge:
             properties.append(f"InaccessiblePaths=-{self.paths.home / relative}")
         return properties
 
+    def picker_mounts(self) -> list[str]:
+        """Build a local variant with its own bundle ID, confined to the unit.
+
+        The launcher validates both runtime trees on startup. Keep all of those
+        checks, including every untouched file, and never write into either tree.
+        """
+        if PIN["version"] != "6.2.2":
+            return []
+        installed = self.paths.core_home / "versions/6.2.2-linux-x64"
+        if not installed.exists():  # First launch installs the original before setup restarts it.
+            return []
+        roots = (self.paths.app / "resources/runtime", installed)
+        name = "app/browser-helper.cjs"
+        for root in roots:
+            for relative, digest in ((name, PICKER_HELPER_SHA256), ("manifest.json", PICKER_MANIFEST_SHA256)):
+                path = root / relative
+                if (path.resolve() != path or not path.is_file() or path.stat().st_size > 1_200_000
+                        or any(c.isspace() or c in ':%"\\' for c in str(path))
+                        or sha256_file(path) != digest):
+                    raise BridgeError("Origem do adaptador Web não confere. Arquivos preservados.", "picker-version")
+        patched = adapt_picker_helper((installed / name).read_bytes())
+        original = (installed / "manifest.json").read_bytes()
+        if sha256_bytes(original) != PICKER_MANIFEST_SHA256:
+            raise BridgeError("Manifesto Web alterado durante a abertura.", "picker-version")
+        manifest = json.loads(original)
+        digest = hashlib.sha256()
+        for item in manifest["files"]:
+            if item["path"] == name:
+                item.update(size=len(patched), sha256=sha256_bytes(patched))
+            digest.update(f"{item['path']}\0{item['size']}\0{item['sha256']}\0".encode())
+        manifest["bundleId"] = digest.hexdigest()
+        mounts = []
+        for relative, suffix, data in ((name, "cjs", patched), ("manifest.json", "json", json.dumps(manifest).encode())):
+            target = self.paths.root / f"picker-6.2.2.{suffix}"
+            atomic_write(target, data)
+            mounts.extend(f"BindReadOnlyPaths={target}:{root / relative}" for root in roots)
+        return mounts
+
     def seed_codex_home(self) -> None:
         private_dir(self.paths.codex_home)
         if not self.paths.codex_config.exists():
@@ -2461,6 +2547,7 @@ class Bridge:
                    "--description=PhaseZero ChatGPT Web launcher (experimental)",
                    "-p", "KillMode=mixed", "-p", "TimeoutStopSec=45", "-p", "Restart=no"]
         properties = self.hardening_properties()
+        properties.extend(self.picker_mounts())
         config = self.upstream_config() or {}
         if config.get("mode") == "full":
             properties.append(self.tunnel_secrets_mount())
@@ -4604,14 +4691,84 @@ class Bridge:
         """Codex's own login in the dedicated profile (needed for the model list)."""
         return (self.paths.codex_home / "auth.json").is_file()
 
-    def visible_web_models(self) -> list[str]:
-        """Labels the Desktop selector really shows; tier slugs are hidden there."""
+    def last_web_delivery(self) -> str | None:
+        """Keep the last accepted send visible across failed background requests."""
+        root = self.paths.core_home / "diagnostics/browser-turns"
+        try:
+            if root.resolve() != root:
+                return None
+            traces = sorted((d for d in root.iterdir() if not d.is_symlink() and d.is_dir()
+                             and re.fullmatch(r"[a-f0-9]{12}-[a-f0-9]{8}", d.name)),
+                            key=lambda d: d.stat().st_mtime_ns, reverse=True)
+            pending = None
+            for folder in traces:
+                steps = {file.stem.partition("-")[2] for file in folder.glob("[0-9][0-9]-*.json")
+                         if not file.is_symlink() and file.is_file()}
+                at = dt.datetime.fromtimestamp(folder.stat().st_mtime).strftime("%d/%m %H:%M:%S")
+                if "send-accepted" not in steps:
+                    if pending is None:
+                        status = ("falha sem confirmação de envio" if "turn-failed" in steps
+                                  else "envio ainda sem confirmação")
+                        pending = f"Última tentativa · {at} · {status}."
+                    continue
+                message = f"Último envio Web · {at} · aceito pelo ChatGPT"
+                if "connector-selected" in steps:
+                    message += " com o conector"
+                if "turn-completed" in steps:
+                    message += " · resposta concluída"
+                elif "turn-failed" in steps:
+                    message += " · falha após envio"
+                return message + "." + ("\n" + pending if pending else "")
+            return pending
+        except (OSError, ValueError, OverflowError):
+            return None
+
+    def desktop_models(self) -> dict[str, str]:
+        """Only public Web entries in this profile's local Codex catalog."""
         cache = self._read_json(self.paths.codex_home / "models_cache.json") or {}
         models = cache.get("models")
-        return [str(item["display_name"]) for item in models if isinstance(item, dict)
-                and str(item.get("slug", "")).startswith(WEB_MODEL_PREFIX)
-                and item.get("visibility") == "list" and item.get("display_name")
-                ] if isinstance(models, list) else []
+        return {item["slug"]: item["display_name"] for item in models
+                if isinstance(item, dict) and item.get("visibility") == "list"
+                and isinstance(item.get("slug"), str)
+                and re.fullmatch(r"chatgpt-web/[a-z0-9][a-z0-9.-]*", item["slug"])
+                and isinstance(item.get("display_name"), str)
+                and item["display_name"].endswith("(Web)")} if isinstance(models, list) else {}
+
+    def visible_web_models(self) -> list[str]:
+        return list(self.desktop_models().values())
+
+    def prepare_desktop_model(self, models: dict[str, str]) -> str | None:
+        """Prefer the user's Web choice. Never substitute a different Web model silently."""
+        path = self.paths.codex_config
+        text = self._config_text()
+        config = tomllib.loads(text)
+        current = config.get("model")
+        if isinstance(current, str) and current.startswith(WEB_MODEL_PREFIX) and (not models or current in models):
+            return current
+        if not models:
+            return None  # Initial login populates the catalog.
+        model = "chatgpt-web/gpt-6.2-sol"
+        if model not in models:
+            if len(models) != 1:
+                raise BridgeError("Selecione um modelo (Web) no modo Codex ou atualize o catálogo.",
+                                  "desktop-model")
+            model = next(iter(models))
+        if path.is_symlink() or path.resolve() == (self.paths.live_codex_home / "config.toml").resolve():
+            raise BridgeError("Configuração do perfil Web redirecionada.", "desktop-model")
+        line = f'model = "{model}"'
+        if "model" in config:
+            updated = re.sub(r"""(?m)^[ \t]*model[ \t]*=[ \t]*["'][a-zA-Z0-9_./-]+["']""",
+                             line, text, count=1)
+        else:
+            updated = line + "\n" + text
+        if tomllib.loads(updated) != {**config, "model": model}:
+            raise BridgeError("Formato de modelo não reconhecido. Configuração preservada.", "desktop-model")
+        private_dir(self.paths.journal)
+        atomic_write(self.paths.journal / f"before-model-{sha256_bytes(text.encode())}.toml", text.encode())
+        if path.is_symlink() or self._config_text() != text:
+            raise BridgeError("Configuração alterada durante a abertura. Tente novamente.", "desktop-model")
+        atomic_write(path, updated.encode())
+        return model
 
     def desktop(self, mode: str = "web") -> dict[str, Any]:
         """Open Codex Desktop as a separate instance bound to the dedicated profile."""
@@ -4671,20 +4828,27 @@ class Bridge:
                 raise BridgeError("Janela Web deste perfil já aberta ou porta ocupada; selecione sua janela.", "desktop-open")
             command = [launcher, "--new-instance"]
         command.append(f"--class={self.paths.window_class}")
+        models = self.desktop_models()
+        selected = None
+        if launcher == str(OFFICIAL_DESKTOP):
+            selected = self.prepare_desktop_model(models)
+            command.append(CODEX_NEW_TASK)
         pid = self.runner.spawn(command, env)
         signed_in = self.codex_signed_in()
-        labels = self.visible_web_models()
+        labels = list(models.values())
         effective_config = tomllib.loads(self._config_text())
         effective_sandbox = effective_config.get("sandbox_mode", "unknown")
         effective_approval = effective_config.get("approval_policy", "unknown")
-        pick = ("No seletor de modelo, escolha um que termine em \"(Web)\""
+        pick = ("No modo Codex, confirme o sufixo (Web) antes de enviar"
                 + (": " + ", ".join(labels[:4]) + "." if labels else
                    ", por exemplo \"GPT-6 Sol (Web)\"."))
+        if selected in models:
+            pick = f"Confira no modo Codex se aparece {models[selected]} antes de enviar."
         guidance = (
             ([] if signed_in else
              ["1. Faça login no Codex NESTA janela nova (só na primeira vez)."])
             + [f"{'1' if signed_in else '2'}. {pick}",
-               "Os modelos Web usam sua conta ChatGPT, não a cota do Codex."]
+               "ChatGPT e Codex podem compartilhar a cota da conta."]
             + (["Abra a pasta do projeto. Revise os pedidos de permissão do conector."] if tools else [])
             + [f"Sandbox deste perfil: {effective_sandbox}; aprovação: {effective_approval}."]
             + ["A outra janela do Codex continua no perfil normal."])
@@ -4692,13 +4856,14 @@ class Bridge:
             guidance.append("Só Luna no catálogo local. Em Contas Codex, use Atualizar modelos Web.")
         if tools and (self.upstream_config() or {}).get("useTemporaryChats") is True:
             guidance.append("Conversa temporária pode ocultar o conector. Confira em Testar ferramenta.")
+        summary = "Túnel Full conectado" if tools else "Sem ferramentas do host"
         notified = self.runner.notify(
-            NOTIFY_TITLE + (" — login necessário" if not signed_in else " — janela aberta"),
+            NOTIFY_TITLE + (" — login necessário" if not signed_in else f" — janela aberta · {summary}"),
             "\n".join(guidance), critical=not signed_in)
         return {"desktop": "started", "mode": mode, "pid": pid,
                 "codexHome": str(self.paths.codex_home), "sandbox": effective_sandbox,
                 "approval": effective_approval,
-                "codexSignedIn": signed_in, "model": self.default_model(),
+                "codexSignedIn": signed_in, "model": selected or self.default_model(),
                 "visibleModels": labels, "guidance": guidance,
                 "notified": notified, "liveCodexRouteTouched": self.live_route_touched()}
 
