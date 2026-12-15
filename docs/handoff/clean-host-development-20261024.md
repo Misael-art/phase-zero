@@ -1,5 +1,38 @@
 # Continuidade PhaseZero em host limpo — 2026-10-24
 
+## Codex Web no Deck — atalho, entrega e cota, 2026-12-14
+
+Incremento `1105759` no PR #132 após `eeb65b6`. No BigLinux KDE
+(2560 × 1040), ChatGPT → Work ocultava o catálogo do perfil dedicado.
+O atalho agora passa `codex://threads/new?mode=codex` ao executável
+oficial com diretório e classe do Web. Confirmados abertura a frio,
+reativação com `gtk-launch phasezero-chatgpt-web`, ícone laranja no KDE,
+GPT-6.2 Sol (Web) Alto e janela nativa preservada. O adaptador do
+launcher 6.2.2 reconhece a escala de quatro posições e os rótulos
+localizados, aguarda a animação e mantém as verificações antes do envio.
+A variante é montada somente na unidade gerenciada, com manifesto e ID
+próprios. Os originais permanecem intactos. Rever ao mudar a versão.
+
+Na GUI sem projeto, duas tentativas pararam antes de submeter. Um único
+envio aceito pelo ChatGPT com conector, execução local de printf e
+resposta confirmada. Edição no projeto e aprovação sob demanda.
+`linux/pz ai codex-profiles --redacted web-tools current --action status`
+confirmou conexão e ferramenta. Uma solicitação posterior de modelo 6
+falhou antes do envio. Último envio e tentativa posterior ficam separados.
+Contas Codex → Comparar atividade mede variação de contadores locais em
+memória, sob demanda, sem ler conversas. A porcentagem semanal agregada
+ficou estável no teste, com outras sessões ativas, e caiu depois. Não
+atribuir custo a uma sessão pela variação do percentual.
+
+Passaram 33 testes direcionados na árvore do incremento, 10 no checkout
+com trabalho simultâneo, verificação do seletor com Node e painel Qt.
+Fôlego adiou a suíte ampla por memória e paginação. Exceção autorizada
+restrita ao reinício monitorado do Web, reserva de 4 GiB, sem interromper
+outros agentes. RTK ausente. CI anterior com sete falhas e um cancelamento.
+Conferir CI do novo SHA e repetir a suíte ampla com folga. Restam validar
+outra conta Full e investigar a seleção secundária de modelo 6 sem trocar
+de modelo silenciosamente. Sem merge ou release.
+
 ## Codex Web no Deck — edição e bandeja, 2026-12-14
 
 Incremento `1c3b47a` após reconciliação `1acce8e` com `6105600` no PR
