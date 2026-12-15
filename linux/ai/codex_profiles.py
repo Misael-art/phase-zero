@@ -629,12 +629,13 @@ class CodexProfiles:
             env['PZ_CHATGPT_WEB_ACCOUNT_COLOR'] = WEB_COLORS[web_color]
         return Bridge(env=env)
 
-    def local_activity(self, profile_id: str) -> dict[str, dict[str, int] | None]:
-        """Local counters only, sampled on demand. Never export them to the CLI."""
+    def local_activity(self, profile_id: str, *, hidden: bool = True, include_web: bool = True):
+        """Read per-thread accounting metadata for the local dialog only."""
+        import hashlib
         import sqlite3
         from contextlib import closing
 
-        def sample(home: Path) -> dict[str, int] | None:
+        def sample(home: Path):
             db = home / "state_5.sqlite"
             try:
                 if (db.resolve() != db or not db.is_file()
@@ -642,18 +643,38 @@ class CodexProfiles:
                     return None
                 with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.05)) as conn:
                     conn.execute("PRAGMA trusted_schema=OFF")
+                    # In current Codex, title may be the entire first user message.
+                    # Only request explicit names when the panel allows identities.
+                    columns = {row[1] for row in conn.execute("PRAGMA table_info(threads)")}
+                    fields = ["model", "updated_at", "created_at"]
+                    if not hidden:
+                        fields += ["name", "agent_nickname", "cwd"]
+                    selected = ", ".join(key if key in columns else "NULL" for key in fields)
                     # Never compare truncated lists. A thread outside the first
                     # sample would appear to consume its entire history.
-                    rows = conn.execute("SELECT id, tokens_used FROM threads LIMIT 5001").fetchall()
-                    if len(rows) > 5000 or any(not isinstance(n, int) or n < 0 for _, n in rows):
+                    rows = conn.execute(f"SELECT id, tokens_used, {selected} FROM threads LIMIT 5001").fetchall()
+                    if len(rows) > 5000:
                         return None
-                    return dict(rows)
-            except (OSError, RuntimeError, sqlite3.Error, ValueError):
+                    data = {}
+                    for key, tokens, *values in rows:
+                        if not isinstance(key, str) or not isinstance(tokens, int) or tokens < 0:
+                            return None
+                        item = dict(zip(fields, values))
+                        item["tokens"] = tokens
+                        if "cwd" in item:
+                            item["project"] = Path(item.pop("cwd") or "").name
+                        data[hashlib.sha256(key.encode()).hexdigest()] = item
+                    return data
+            except (OSError, RuntimeError, sqlite3.Error, TypeError, ValueError):
                 return None
 
         row = self.get(profile_id)
-        return {"Codex instalado": sample(self.native_home(row)),
-                "Codex Web": sample(self.bridge(row).paths.codex_home)}
+        if row.get("archived"):
+            raise ProfileError("Perfil arquivado.")
+        result = {"Codex instalado": sample(self.native_home(row))}
+        if include_web:
+            result["Codex Web"] = sample(self.bridge(row).paths.codex_home)
+        return result
 
     def web_snapshot(self, row: dict) -> dict:
         from linux.ai.chatgpt_web_bridge import BridgeError, DEFAULT_WEB_MODE

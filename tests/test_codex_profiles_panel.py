@@ -286,18 +286,110 @@ def test_web_activity_comparison_reads_only_selected_profile_on_demand(panel):
     observed = []
 
     def compare(dialog):
+        dialog.show()
+        _finish_activity_read(dialog)
         with closing(sqlite3.connect(native, isolation_level=None)) as conn:
             conn.execute("UPDATE threads SET tokens_used = 9")
             conn.execute("INSERT INTO threads VALUES ('another-id', 4)")
         dialog.findChild(QPushButton, "codexActivityUpdate").click()
-        observed.extend(label.text() for label in dialog.findChildren(QLabel))
+        _finish_activity_read(dialog)
+        for source in dialog.sources:
+            observed.append((source.title, source.status.text(), source.total.text(), source.model.rowCount()))
+        dialog.reject()
         return 0
 
     with patch.object(QDialog, "exec", compare):
-        widget.findChild(QPushButton, "codexCompareActivity").click()
-    assert "Codex instalado · 2 conversas com atividade" in observed
-    assert "Codex Web · 0 conversas com atividade" in observed
-    assert "private-id" not in " ".join(observed)
+        next(button for button in widget.findChildren(QPushButton, "codexCompareActivity")
+             if button.property("profileId") == a["id"]).click()
+    assert observed[0][0] == "Codex instalado" and "2 conversas com atividade" in observed[0][1]
+    assert observed[0][2:] == ("8 tokens", 2)
+    assert observed[1][0] == "Codex Web" and "Sem novos tokens" in observed[1][1]
+    assert observed[1][2:] == ("0 tokens", 1)
     web.unlink()
     web.symlink_to(native)
     assert manager.local_activity(a["id"])["Codex Web"] is None
+
+
+def _finish_activity_read(dialog):
+    from PySide6.QtCore import QEventLoop, QTimer
+    if dialog.worker:
+        loop = QEventLoop()
+        dialog.worker.signals.finished.connect(loop.quit)
+        QTimer.singleShot(2500, loop.quit)
+        loop.exec()
+    assert dialog.worker is None
+    QApplication.processEvents()
+
+
+def test_agent_activity_keeps_messages_and_private_paths_out_of_results(panel):
+    import sqlite3
+    from contextlib import closing
+
+    _, manager, a, _, _ = panel
+    native = manager.native_home(a) / "state_5.sqlite"
+    native.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(native, isolation_level=None)) as conn:
+        conn.execute("CREATE TABLE threads(id TEXT, tokens_used INTEGER, name TEXT, title TEXT, "
+                     "agent_nickname TEXT, cwd TEXT, model TEXT, updated_at INTEGER)")
+        conn.execute("INSERT INTO threads VALUES ('private-id', 92, 'Correções', 'private-message', "
+                     "'Agente A', '/private-path/Projeto', 'gpt-6', 80)")
+    private = manager.local_activity(a["id"], include_web=False)
+    assert set(private) == {"Codex instalado"}
+    assert not any(secret in str(private) for secret in ('private-', 'Correções', 'Agente A', 'Projeto'))
+    public = manager.local_activity(a["id"], hidden=False)
+    record = next(iter(public["Codex instalado"].values()))
+    assert (record["name"], record["agent_nickname"], record["project"]) == ("Correções", "Agente A", "Projeto")
+    assert "private-" not in str(public)
+    assert "Correções" not in str(manager.status())
+
+
+def test_agent_activity_live_totals_recovery_filter_and_restart(panel):
+    from linux.ui_native.codex_activity import CodexActivityDialog
+    from PySide6.QtCore import Qt
+
+    widget, manager, a, _, _ = panel
+    initial = {"alpha": {"tokens": 100, "name": "Build", "updated_at": 10},
+               "beta": {"tokens": 5, "agent_nickname": "Beta", "updated_at": 6}}
+    web = {"alpha": {"tokens": 30, "model": "chatgpt-web/gpt-6.2-sol"}}
+    current = {"Codex instalado": initial, "Codex Web": web}
+
+    def tick(dialog):
+        dialog.refresh()
+        _finish_activity_read(dialog)
+
+    with patch.object(CodexProfiles, "local_activity", side_effect=lambda *a, **k: current.copy()):
+        dialog = CodexActivityDialog(widget, manager.env, a["id"], hidden=False)
+        dialog.show()
+        _finish_activity_read(dialog)
+        native, online = dialog.sources
+        assert dialog.timer.isActive()
+        assert native.total.text() == online.total.text() == "0 tokens"
+        dialog.active.click()
+        assert native.model.rowCount() == online.model.rowCount() == 0
+        current["Codex instalado"] = {"alpha": {"tokens": 101, "name": "Build"},
+                                      "beta": {"tokens": 5005, "agent_nickname": "Beta"},
+                                      "old": {"tokens": 999999, "created_at": 30}}
+        current["Codex Web"] = None
+        tick(dialog)
+        assert "indisponíveis" in online.status.text() and not online.total.text()
+        assert native.total.text() == "5.001 tokens"
+        assert native.model.rowCount() == 2
+        assert native.model.index(0, 0).data().startswith("Beta")
+        assert native.model.index(0, 1).data() == "5.000"
+        assert native.model.index(0, 2).data() == "5.005"
+        current["Codex Web"] = {"alpha": {**web["alpha"], "tokens": 39}}
+        current["Codex instalado"]["alpha"]["tokens"] = 1
+        tick(dialog)
+        assert native.total.text() == "5.001 tokens"
+        assert online.total.text() == "9 tokens"
+        assert online.model.index(0, 3).data() == "gpt-6.2-sol"
+        dialog.resize(610, 480)
+        QApplication.processEvents()
+        assert online.table.isColumnHidden(4)
+        assert "gpt-6.2-sol" in online.model.index(0, 0).data(Qt.ToolTipRole)
+        dialog.reset.click()
+        _finish_activity_read(dialog)
+        assert native.total.text() == online.total.text() == "0 tokens"
+        dialog.close()
+        assert not dialog.timer.isActive()
+        dialog.deleteLater()
