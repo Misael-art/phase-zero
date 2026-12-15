@@ -50,6 +50,7 @@ _AI_APPS = {
 }
 _PROXIES = {"kimi": "kimiproxy", "qwen": "qwen-proxy", "deeps": "deepseek-proxy", "mimo": "mimo-proxy"}
 _EXTRA_APPS = {
+    "antigravity": "Google Antigravity",
     "codex": "Codex CLI",
     "ai-memory": "ai-memory", "claude-code": "Claude Code", "claude-desktop": "Claude Desktop",
     "codex-desktop": "Codex Desktop", "codexbar": "CodexBar", "deepseek-proxy": "DeepSeek Proxy",
@@ -61,6 +62,9 @@ _EXTRA_APPS = {
     "9router": "9Router", "usagebar": "UsageBar",
 }
 _EXTRA_APP_METADATA = {
+    "antigravity": {
+        "sources": [{"kind": "official", "name": "Google Antigravity para Linux"}],
+    },
     "deepseek-harness": {
         "risk": "high",
         "license": "MIT",
@@ -71,6 +75,7 @@ _EXTRA_APP_METADATA = {
     },
 }
 _DESKTOP_ENTRY_HINTS = {
+    "app.antigravity": ("phasezero-antigravity", "antigravity"),
     "app.claude-desktop": ("claude-desktop",),
     "app.qwen-code-desktop": ("qwen-code-desktop",),
 }
@@ -79,11 +84,13 @@ _DESKTOP_ENTRY_HINTS = {
 # `server.llm` keeps its model/server workflow, but delegates the package setup
 # to the canonical Ollama installer.
 _CANONICAL_APP_ACTIONS = {
+    "app.antigravity": "ai.desktop.antigravity.install",
     "app.ai-memory": "ai.memory",
     "app.ollama": "ai.ollama",
     "app.deepseek-harness": "ai.deepseek-harness-install",
 }
 _INSTALL_AUTHORITY_BY_ACTION = {
+    "ai.desktop.antigravity.install": "linux/ai/desktop-apps.sh",
     "ai.memory": "linux/ai/memory_manager.py",
     "ai.deepseek-harness-install": "linux/ai/deepseek_harness_manager.py",
     "ai.ollama": "linux/ai/setup-ollama.sh",
@@ -99,6 +106,7 @@ _COMPARISON_CATEGORY_BY_APP = {
 }
 _INSTANCE_KEY_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 _PRODUCT_SEARCH_TERMS = {
+    "app.antigravity": ("Google", "Gemini", "agente de programação", "ai-memory"),
     "app.ollama": ("chat local", "modelos locais", "LLM local"),
     "app.vscode": ("programar", "editor de código", "desenvolver software"),
     "app.vscodium": ("programar", "editor de código", "desenvolver software"),
@@ -132,7 +140,8 @@ def _ai_app(action_id: str) -> str | None:
     suffix = action_id.removeprefix("ai.")
     if suffix.startswith("desktop."):
         name = suffix.split(".", 2)[1]
-        return {"claude": "claude-desktop", "qwen": "qwen-code-desktop", "codex": "codex-desktop"}.get(name)
+        return {"claude": "claude-desktop", "qwen": "qwen-code-desktop",
+                "codex": "codex-desktop", "antigravity": "antigravity"}.get(name)
     if suffix.startswith("proxies-"):
         for token, name in _PROXIES.items():
             if (

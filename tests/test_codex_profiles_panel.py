@@ -6,10 +6,10 @@ from unittest.mock import patch
 import pytest
 import json
 from PySide6.QtCore import QObject, Signal, QEvent
-from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QDialog
+from PySide6.QtWidgets import QApplication, QLabel, QPushButton, QDialog, QDialogButtonBox, QLineEdit
 
-from linux.ai.codex_profiles import CodexProfiles
-from linux.ui_native.codex_profiles_panel import CodexProfilesPanel, CodexProfileDialog
+from linux.ai.codex_profiles import DOT_HOME_URL, CodexProfiles
+from linux.ui_native.codex_profiles_panel import CodexProfilesPanel, CodexProfileDialog, DotAccessPanel
 
 
 class Runner(QObject):
@@ -18,6 +18,8 @@ class Runner(QObject):
 
 @pytest.fixture
 def panel(tmp_path, monkeypatch):
+    for key in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"):
+        monkeypatch.delenv("PZ_CODEX_ACCOUNTS_" + key, raising=False)
     app = QApplication.instance() or QApplication([])
     for key, folder in (("HOME", "home"), ("XDG_DATA_HOME", "data"),
                         ("XDG_CONFIG_HOME", "config"), ("XDG_STATE_HOME", "state")):
@@ -33,6 +35,39 @@ def panel(tmp_path, monkeypatch):
     app.sendPostedEvents(None, QEvent.DeferredDelete)
 
 
+def test_dot_panel_reopens_the_saved_conversation_in_the_default_browser(panel):
+    widget, manager, _a, _b, _app = panel
+    manager.desktop_dir().mkdir(parents=True)
+    dot = widget.findChild(DotAccessPanel)
+    dot.refresh()
+    url = "https://chatgpt.com/dots/11111111-2222-3333-4444-555555555555~0123456789abcdef0123456789abcdef"
+
+    def fill_shortcut(dialog):
+        field = dialog.findChild(QLineEdit, "dotConversationUrl")
+        save = dialog.findChild(QDialogButtonBox).button(QDialogButtonBox.Save)
+        field.setText(url + "?control=placeholder")
+        save.click()
+        assert dialog.result() != QDialog.Accepted
+        assert manager.dot_conversation() is None
+        field.setText(url)
+        save.click()
+        return dialog.result()
+
+    with patch("linux.ui_native.codex_profiles_panel.QDesktopServices.openUrl", return_value=True) as open_url:
+        dot.open_button.click()
+        assert open_url.call_args.args[0].toString() == DOT_HOME_URL
+        assert dot.save_button.text() == "Criar atalho"
+        with patch.object(QDialog, "exec", fill_shortcut):
+            dot.save_button.click()
+        assert dot.save_button.text() == "Atualizar atalho"
+        dot.open_button.click()
+        assert open_url.call_args.args[0].toString() == url
+        manager.dot_shortcut_path().unlink()
+        dot.open_button.click()
+        assert open_url.call_count == 2
+        assert dot.open_button.text() == "Abrir Dot no ChatGPT"
+
+
 def test_each_button_dispatches_its_own_profile_without_switching_accounts(panel):
     widget, _manager, a, b, _app = panel
     actions = []
@@ -44,6 +79,24 @@ def test_each_button_dispatches_its_own_profile_without_switching_accounts(panel
     assert actions[0].args == ("ai", "codex-profiles", "--redacted", "open", a["id"], "--surface", "desktop")
     assert actions[1].args == ("ai", "codex-profiles", "--redacted", "open", b["id"], "--surface", "desktop")
     assert all(not action.elevated for action in actions)
+
+
+def test_codex_web_card_uses_the_same_desktop_shortcut(panel):
+    from linux.ui_native.pages.ai_dev import AiDevPage
+
+    widget, manager, _a, _b, _app = panel
+    manager.desktop_dir().mkdir(parents=True)
+    manager.save_dot_shortcut("https://chatgpt.com/c/11111111-2222-3333-4444-555555555555")
+
+    class WebCard:
+        _bridge_buttons = {}
+
+    with patch("linux.ui_native.pages.ai_dev._bridge_opted_in", return_value=True):
+        card = AiDevPage._build_bridge_card(WebCard())
+    assert card.findChild(DotAccessPanel).open_button.text() == "Abrir conversa"
+    widget.findChild(DotAccessPanel).refresh()
+    assert widget.findChild(DotAccessPanel).open_button.text() == "Abrir conversa"
+    card.close()
 
 
 def test_privacy_hides_labels_and_ids_and_archived_profile_only_offers_restore(panel):
@@ -138,7 +191,7 @@ def test_web_plan_defaults_and_policy_changes_are_scoped_to_selected_account(pan
     from PySide6.QtWidgets import QComboBox
     policies = {p.property("profileId"): p for p in widget.findChildren(QComboBox, "codexProfileWebPolicy")}
     setup = {p.property("profileId"): p for p in widget.findChildren(QPushButton, "codexProfileWebSetup")}
-    assert setup[a["id"]].isEnabled() and not setup[b["id"]].isEnabled()
+    assert not setup[a["id"]].isEnabled() and b["id"] not in setup
     assert all(p.currentData() == "auto" for p in policies.values())
     actions = []
     widget.action_requested.connect(actions.append)
@@ -151,6 +204,13 @@ def test_web_plan_defaults_and_policy_changes_are_scoped_to_selected_account(pan
     tool.click()
     assert actions[-1].args[-4:] == ("web-tools", a["id"], "--action", "status")
     assert not actions[-1].mutable
+    import_button = next(p for p in widget.findChildren(QPushButton)
+                         if p.property("webRole") == "codexProfileWebImport"
+                         and p.property("profileId") == a["id"])
+    import_button.click()
+    assert actions[-1].args[-5:] == ("web-archive", a["id"], "import", "--file", "{input}")
+    assert actions[-1].parameters[0].kind == "file"
+    assert actions[-1].links[0][1].endswith(".AppImage")
 
 
 
@@ -172,3 +232,164 @@ assert image.pixelColor(52, 64).alpha() == 0
 """
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stderr
+
+
+def test_web_model_recovery_targets_only_selected_profile(panel):
+    widget, manager, a, b, app = panel
+    manager.set_web_policy(a["id"], "on")
+    bridge = manager.bridge(a)
+    bridge.opt_in({"experimental", "unofficial", "unsigned", "same-user-boundary", "no-quota-promise"})
+    bridge.paths.core_home.mkdir(exist_ok=True)
+    (bridge.paths.core_home / "config.json").write_text('{"mode":"full","useTemporaryChats":true}')
+    bridge.paths.codex_home.mkdir(exist_ok=True)
+    (bridge.paths.codex_home / "models_cache.json").write_text(json.dumps({"models": [
+        {"slug": "chatgpt-web/luna", "display_name": "Luna (Web)", "visibility": "list"}]}))
+    widget.refresh()
+    app.sendPostedEvents(None, QEvent.DeferredDelete)
+    labels = " ".join(label.text() for label in widget.findChildren(QLabel))
+    assert "Só Luna" in labels and "temporárias" in labels
+    actions = []
+    widget.action_requested.connect(actions.append)
+    widget.findChild(QPushButton, "codexProfileWebRefresh").click()
+    assert actions[-1].args[-4:] == ("web-tools", a["id"], "--action", "refresh-models")
+    assert actions[-1].mutable
+    toggle = widget.findChild(QPushButton, "codexProfileWebSettings")
+    assert not toggle.isChecked()
+    toggle.click()
+    assert toggle.isChecked()
+    widget.findChild(QPushButton, "codexProfileWebRead").click()
+    assert actions[-1].args[-4:] == ("web-tools", a["id"], "--action", "isolated")
+
+
+def test_web_activity_comparison_reads_only_selected_profile_on_demand(panel):
+    import sqlite3
+    from contextlib import closing
+
+    widget, manager, a, b, app = panel
+    manager.set_web_policy(a["id"], "on")
+    bridge = manager.bridge(a)
+    bridge.opt_in({"experimental", "unofficial", "unsigned", "same-user-boundary", "no-quota-promise"})
+    bridge.paths.core_home.mkdir(exist_ok=True)
+    (bridge.paths.core_home / "config.json").write_text('{"mode":"full"}')
+    native = manager.native_home(a) / "state_5.sqlite"
+    web = bridge.paths.codex_home / "state_5.sqlite"
+    assert manager.local_activity(a["id"])["Codex Web"] is None
+    assert not web.exists()
+    for path in (native, web):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(sqlite3.connect(path, isolation_level=None)) as conn:
+            conn.execute("CREATE TABLE threads(id TEXT PRIMARY KEY, tokens_used INTEGER)")
+            conn.execute("INSERT INTO threads VALUES ('private-id', 5)")
+    assert manager.local_activity(b["id"])["Codex instalado"] is None
+    widget.refresh()
+    app.sendPostedEvents(None, QEvent.DeferredDelete)
+    observed = []
+
+    def compare(dialog):
+        dialog.show()
+        _finish_activity_read(dialog)
+        with closing(sqlite3.connect(native, isolation_level=None)) as conn:
+            conn.execute("UPDATE threads SET tokens_used = 9")
+            conn.execute("INSERT INTO threads VALUES ('another-id', 4)")
+        dialog.findChild(QPushButton, "codexActivityUpdate").click()
+        _finish_activity_read(dialog)
+        for source in dialog.sources:
+            observed.append((source.title, source.status.text(), source.total.text(), source.model.rowCount()))
+        dialog.reject()
+        return 0
+
+    with patch.object(QDialog, "exec", compare):
+        next(button for button in widget.findChildren(QPushButton, "codexCompareActivity")
+             if button.property("profileId") == a["id"]).click()
+    assert observed[0][0] == "Codex instalado" and "2 conversas com atividade" in observed[0][1]
+    assert observed[0][2:] == ("8 tokens", 2)
+    assert observed[1][0] == "Codex Web" and "Sem novos tokens" in observed[1][1]
+    assert observed[1][2:] == ("0 tokens", 1)
+    web.unlink()
+    web.symlink_to(native)
+    assert manager.local_activity(a["id"])["Codex Web"] is None
+
+
+def _finish_activity_read(dialog):
+    from PySide6.QtCore import QEventLoop, QTimer
+    if dialog.worker:
+        loop = QEventLoop()
+        dialog.worker.signals.finished.connect(loop.quit)
+        QTimer.singleShot(2500, loop.quit)
+        loop.exec()
+    assert dialog.worker is None
+    QApplication.processEvents()
+
+
+def test_agent_activity_keeps_messages_and_private_paths_out_of_results(panel):
+    import sqlite3
+    from contextlib import closing
+
+    _, manager, a, _, _ = panel
+    native = manager.native_home(a) / "state_5.sqlite"
+    native.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(native, isolation_level=None)) as conn:
+        conn.execute("CREATE TABLE threads(id TEXT, tokens_used INTEGER, name TEXT, title TEXT, "
+                     "agent_nickname TEXT, cwd TEXT, model TEXT, updated_at INTEGER)")
+        conn.execute("INSERT INTO threads VALUES ('private-id', 92, 'Correções', 'private-message', "
+                     "'Agente A', '/private-path/Projeto', 'gpt-6', 80)")
+    private = manager.local_activity(a["id"], include_web=False)
+    assert set(private) == {"Codex instalado"}
+    assert not any(secret in str(private) for secret in ('private-', 'Correções', 'Agente A', 'Projeto'))
+    public = manager.local_activity(a["id"], hidden=False)
+    record = next(iter(public["Codex instalado"].values()))
+    assert (record["name"], record["agent_nickname"], record["project"]) == ("Correções", "Agente A", "Projeto")
+    assert "private-" not in str(public)
+    assert "Correções" not in str(manager.status())
+
+
+def test_agent_activity_live_totals_recovery_filter_and_restart(panel):
+    from linux.ui_native.codex_activity import CodexActivityDialog
+    from PySide6.QtCore import Qt
+
+    widget, manager, a, _, _ = panel
+    initial = {"alpha": {"tokens": 100, "name": "Build", "updated_at": 10},
+               "beta": {"tokens": 5, "agent_nickname": "Beta", "updated_at": 6}}
+    web = {"alpha": {"tokens": 30, "model": "chatgpt-web/gpt-6.2-sol"}}
+    current = {"Codex instalado": initial, "Codex Web": web}
+
+    def tick(dialog):
+        dialog.refresh()
+        _finish_activity_read(dialog)
+
+    with patch.object(CodexProfiles, "local_activity", side_effect=lambda *a, **k: current.copy()):
+        dialog = CodexActivityDialog(widget, manager.env, a["id"], hidden=False)
+        dialog.show()
+        _finish_activity_read(dialog)
+        native, online = dialog.sources
+        assert dialog.timer.isActive()
+        assert native.total.text() == online.total.text() == "0 tokens"
+        dialog.active.click()
+        assert native.model.rowCount() == online.model.rowCount() == 0
+        current["Codex instalado"] = {"alpha": {"tokens": 101, "name": "Build"},
+                                      "beta": {"tokens": 5005, "agent_nickname": "Beta"},
+                                      "old": {"tokens": 999999, "created_at": 30}}
+        current["Codex Web"] = None
+        tick(dialog)
+        assert "indisponíveis" in online.status.text() and not online.total.text()
+        assert native.total.text() == "5.001 tokens"
+        assert native.model.rowCount() == 2
+        assert native.model.index(0, 0).data().startswith("Beta")
+        assert native.model.index(0, 1).data() == "5.000"
+        assert native.model.index(0, 2).data() == "5.005"
+        current["Codex Web"] = {"alpha": {**web["alpha"], "tokens": 39}}
+        current["Codex instalado"]["alpha"]["tokens"] = 1
+        tick(dialog)
+        assert native.total.text() == "5.001 tokens"
+        assert online.total.text() == "9 tokens"
+        assert online.model.index(0, 3).data() == "gpt-6.2-sol"
+        dialog.resize(610, 480)
+        QApplication.processEvents()
+        assert online.table.isColumnHidden(4)
+        assert "gpt-6.2-sol" in online.model.index(0, 0).data(Qt.ToolTipRole)
+        dialog.reset.click()
+        _finish_activity_read(dialog)
+        assert native.total.text() == online.total.text() == "0 tokens"
+        dialog.close()
+        assert not dialog.timer.isActive()
+        dialog.deleteLater()

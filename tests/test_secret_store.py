@@ -108,3 +108,20 @@ def test_secret_service_failures_are_sanitized_and_never_fall_back(monkeypatch):
         SecretServiceStore().lookup(reference)
     assert secret not in str(unavailable.value)
     assert unavailable.value.__cause__ is None
+
+
+@pytest.mark.parametrize("locked,expected", [([True], True), ([False], False), ([True, True], False), ([], False)])
+def test_locked_collection_can_hide_schema_but_secret_reads_stay_scoped(locked, expected):
+    api = _FakeSecretAPI()
+    reference = new_secret_reference()
+    def search(schema, attrs, flags, cancel):
+        assert attrs == {"reference": reference}
+        return [] if schema else [SimpleNamespace(get_locked=lambda value=v: value) for v in locked]
+    service = SimpleNamespace(search_sync=search)
+    api.Service = SimpleNamespace(get_sync=lambda flags, cancel: service)
+    api.ServiceFlags = SimpleNamespace(NONE=0)
+    api.SearchFlags = SimpleNamespace(ALL=1)
+    store = SecretServiceStore(api)
+    assert store.is_locked(reference) is expected
+    assert store.lookup(reference) is None
+    assert api.calls[-1][1][0] == "org.phasezero.AccountCredential"

@@ -5,6 +5,21 @@ raiz registrada, mesma branch `codex/clean-host-dev-bootstrap`, PR #129.
 Base: `faec0240`. Regras atuais de raiz única substituem referências históricas
 a worktrees em roadmaps antigos. Não há instalação paralela de produto.
 
+## Jornada Grok Build no Linux — 2026-12-01
+
+`pz ai menu` → **K. Grok Build · instalação e ai-memory**. O plano
+mostra versão estável, origem, tamanho e destino. A instalação confere o
+checksum publicado pela xAI, verifica o executável e preserva instalações
+existentes. Pacote acima de 70 MB exige arquivo manual. CLI:
+`pz ai grok-build plan|install|status|configure`; a opção
+`install --version V --archive ARQUIVO` importa um pacote local.
+
+`configure` retoma apenas a configuração pelo adaptador `wire-agent grok grok`.
+O estado distingue binário no PATH, MCP e hooks registrados e login a
+verificar. O login usa o fluxo oficial do Grok. Aceite funcional exige
+listar o MCP no cliente e observar uma chamada de memória e seus hooks em
+uma conversa autenticada no projeto.
+
 ## Propósito e decisões
 
 Reduzir contexto desnecessário sem reduzir qualidade, quebrar continuidade ou
