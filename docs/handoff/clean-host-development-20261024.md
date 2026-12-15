@@ -1,5 +1,31 @@
 # Continuidade PhaseZero em host limpo — 2026-10-24
 
+## Contas Codex — consumo por agente, 2026-12-14
+
+Incremento `de9c015` após `39c543d`, PR #132. O botão Consumo por agente
+substitui Comparar atividade no cartão de cada perfil. O diálogo mostra os
+contadores locais por conversa e separa o instalado do Web configurado.
+A medição começa na abertura e se atualiza em segundo plano a cada 10 s
+enquanto o diálogo está aberto. Reiniciar medição só troca a referência
+em memória. Intervalos usam diferenças positivas de `threads.tokens_used`.
+Cache, modelo e outras sessões impedem converter volume local em percentual
+da cota compartilhada. O perfil local não comprova identidade do provedor.
+
+Leitura SQLite em modo somente leitura, limitada a 5.000 conversas por
+origem. Base ausente, inacessível ou acima do limite fica indisponível.
+O campo `title` pode conter a solicitação inteira. Usar somente `name`,
+`agent_nickname` e nome da pasta quando a privacidade permitir. Evitar
+registrar esses dados em logs, CLI, repositório ou capturas públicas.
+
+No Deck BigLinux KDE, a abertura pelo comando do atalho com Qt XCB
+confirmou duas listas, atualização automática em um minuto com sessões
+simultâneas, filtro e reinício. O Web ficou sem novos tokens, sem enviar
+mensagem de teste. Conferidos tamanhos reduzidos e temas claro e escuro.
+Passaram os 14 testes do painel no checkout e 30 testes direcionados de
+perfis, painel e contas na árvore do incremento. RTK ausente. Sem suíte
+ampla neste lote. Segunda conta só com fixture. Conferir o CI do novo SHA.
+`39c543d` já tinha duas falhas em arch-clean-host e checks pendentes.
+
 ## Codex Web no Deck — atalho, entrega e cota, 2026-12-14
 
 Incremento `1105759` no PR #132 após `eeb65b6`. No BigLinux KDE
