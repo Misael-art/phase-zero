@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import re
 import secrets
+import threading
 from typing import Any
 
 
@@ -24,6 +25,10 @@ _IS_WINDOWS = os.name == "nt"
 
 class SecretStoreUnavailable(RuntimeError):
     """Secure store missing, locked, or unable to complete an operation."""
+
+
+class SecretStoreLocked(SecretStoreUnavailable):
+    """The credential exists, but its collection is locked."""
 
 
 def new_secret_reference() -> str:
@@ -134,6 +139,58 @@ class SecretServiceStore:
         if not isinstance(secret, str):
             raise SecretStoreUnavailable("Secret Service returned invalid credential data")
         return secret
+
+    def _items(self, reference: str) -> tuple[list[Any], Any]:
+        api = self._api()
+        try:
+            service = api.Service.get_sync(api.ServiceFlags.NONE, None)
+            attributes = {_ATTRIBUTE_NAME: reference}
+            items = list(service.search_sync(self._schema, attributes, api.SearchFlags.ALL, None) or [])
+            if not items:
+                # A locked GNOME collection can match the opaque handle but
+                # hide xdg:schema. Only discover a unique locked candidate.
+                # Secret reads and deletion still require the original schema.
+                matches = list(service.search_sync(None, attributes, api.SearchFlags.ALL, None) or [])
+                if len(matches) == 1 and matches[0].get_locked():
+                    items = matches
+            return items, service
+        except Exception:
+            raise SecretStoreUnavailable("Secret Service could not search credential") from None
+
+    def is_locked(self, reference: str) -> bool:
+        """True when the credential exists only in a locked collection.
+
+        A lookup in a locked collection returns nothing, which otherwise reads
+        as a missing credential (gnome-keyring locks again after each reboot
+        when the session login does not unlock it).
+        """
+        reference = _validate_reference(reference)
+        items, _ = self._items(reference)
+        return bool(items) and all(item.get_locked() for item in items)
+
+    def unlock(self, reference: str, timeout: float = 120) -> bool:
+        """Ask the user's Secret Service to unlock the item; it shows its own prompt.
+
+        The password goes from the person straight to the keyring prompter;
+        PhaseZero never sees it. Returns True when the item is unlocked.
+        """
+        reference = _validate_reference(reference)
+        items, service = self._items(reference)
+        if not items:
+            return False
+        try:
+            from gi.repository import Gio
+
+            cancellable = Gio.Cancellable()
+            timer = threading.Timer(timeout, cancellable.cancel)
+            timer.start()
+            try:
+                service.unlock_sync(items, cancellable)
+            finally:
+                timer.cancel()
+        except Exception:
+            pass  # cancelled, dismissed or timed out: report the resulting state
+        return not self.is_locked(reference)
 
     def delete(self, reference: str) -> bool:
         """Delete matching credential; return False when handle had no item."""

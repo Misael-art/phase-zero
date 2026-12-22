@@ -15,6 +15,13 @@ class ActionParameter:
     required: bool = True
     choices: tuple[str, ...] = field(default_factory=tuple)
     placeholder: str = ""
+    # Plain-language hint shown under the field (what to type, where to find it).
+    help: str = ""
+    # Prefilled value; a page may override it with a host-specific suggestion.
+    default: str = ""
+    # Secret fields: ask twice and require a minimum length before running.
+    confirm: bool = False
+    min_length: int = 0
 
 
 @dataclass(frozen=True)
@@ -54,6 +61,11 @@ class ActionSpec:
     preview_kind_override: str = ""
     # LUX-022: per-action timeout in seconds (0 = runner default by kind).
     timeout_s: int = 0
+    # Step-by-step explanation shown at the top of the parameter dialog, and
+    # (label, url) pairs offered as "open in browser" buttons, for people who
+    # do not know the underlying tool.
+    guide: str = ""
+    links: tuple[tuple[str, str], ...] = field(default_factory=tuple)
 
     @property
     def preview_kind(self) -> str:

@@ -25,6 +25,10 @@ QWEN_ROOT="${PZ_QWEN_ROOT:-${XDG_DATA_HOME:-$HOME/.local/share}/phasezero/qwen-c
 QWEN_CACHE="${PZ_QWEN_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/phasezero/qwen-code-desktop}"
 QWEN_STATE="$QWEN_ROOT/state.json"
 QWEN_CONFIG_DIR="${CRAFT_CONFIG_DIR:-$HOME/.craft-agent}"
+ANTIGRAVITY_ROOT="${XDG_DATA_HOME:-$HOME/.local/share}/phasezero/antigravity"
+ANTIGRAVITY_BINARY="$ANTIGRAVITY_ROOT/current/app/antigravity"
+ANTIGRAVITY_LAUNCHER="$ANTIGRAVITY_ROOT/launch-antigravity"
+ANTIGRAVITY_ENTRY="$PZ_DESKTOP_ENTRIES_DIR/phasezero-antigravity.desktop"
 
 CLAUDE_VERSION=""
 CLAUDE_FILENAME=""
@@ -46,6 +50,12 @@ Actions:
   install-qwen           Install/update official Qwen Code Desktop AppImage
   update-qwen            Alias for install-qwen
   launch-qwen            Launch installed Qwen Code Desktop
+  plan-antigravity       Show official App archive, expected checksum and import path
+  verify-antigravity [archive]  Verify a manually downloaded Antigravity archive
+  install-antigravity [archive] Import the App and configure ai-memory
+  configure-antigravity  Configure ai-memory MCP and hooks for Antigravity
+  status-antigravity     Show installation and memory configuration (JSON)
+  launch-antigravity     Open Google Antigravity App
   codex-guard-once       Repair existing Codex update workspaces
   codex-guard-watch      Watch and repair new Codex update workspaces
   repair-codex           Rebuild failed Codex Desktop candidate
@@ -62,6 +72,141 @@ EOF
 bool_json() {
     "$@" >/dev/null 2>&1 && printf true || printf false
 }
+
+antigravity_archive() {
+    python3 "$PZ_ROOT/linux/ai/antigravity_archive.py" "$@"
+}
+
+antigravity_download_path() {
+    local downloads
+    downloads="$(xdg-user-dir DOWNLOAD 2>/dev/null || true)"
+    [ -n "$downloads" ] && [ "$downloads" != "$HOME" ] || downloads="$HOME/Downloads"
+    printf '%s/Antigravity.tar.gz\n' "$downloads"
+}
+
+plan_antigravity() {
+    local archive="${1:-$(antigravity_download_path)}" release size=null installed=false
+    release="$(antigravity_archive plan)" || return
+    [ ! -f "$archive" ] || size="$(stat -Lc %s -- "$archive")" || return
+    if [ -x "$ANTIGRAVITY_ROOT/$(jq -r .version <<< "$release")/app/antigravity" ]; then
+        installed=true
+    fi
+    jq --arg archive "$archive" --arg destination "$ANTIGRAVITY_ROOT" \
+        --argjson actualSize "$size" --argjson installed "$installed" '
+        . + {archive:$archive,destination:$destination,manualDownload:true,
+             archiveState:(if $actualSize == .sizeBytes then "available" elif $actualSize != null then "incomplete" else "missing" end)}
+        | .blockers = (if $installed or .archiveState == "available" then []
+            elif .archiveState == "incomplete" then ["O tamanho do arquivo difere do pacote oficial. Conclua o download ou selecione outro arquivo."]
+            else ["Baixe o pacote oficial ou selecione o arquivo já baixado."] end)
+        | .summary = (if $installed then "Revisar integração do Antigravity instalado."
+            else "Revisar instalação do Google Antigravity " + .version + "." end)
+        | .reasons = (if $installed then ["Preparar o atalho do Antigravity e a integração com ai-memory."]
+            else ["Conferir a integridade do arquivo e instalar o Google Antigravity para este usuário.",
+                  "Criar o atalho e configurar a integração com ai-memory."] end)
+        ' <<< "$release"
+}
+
+antigravity_external() {
+    pz_app_already_installed --name Antigravity --pacman antigravity --bin antigravity \
+        --appimage 'Antigravity*.AppImage' --desktop-exec Antigravity ||
+        pz_app_already_installed --bin Antigravity
+}
+
+configure_antigravity() {
+    bash "$PZ_ROOT/linux/ai/setup-memory.sh" wire-agent antigravity-cli antigravity-cli
+}
+
+write_antigravity_launcher() {
+    pz_write_managed_file "$ANTIGRAVITY_LAUNCHER" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+app="$(dirname -- "${BASH_SOURCE[0]}")/current/app/antigravity"
+# Chromium's SingletonSocket cannot fit in nested Fôlego job directories.
+export TMPDIR="${XDG_CACHE_HOME:-$HOME/.cache}/phasezero/antigravity-tmp"
+(umask 077; mkdir -p -- "$TMPDIR")
+exec "$app" "$@"
+EOF
+    chmod 0755 "$ANTIGRAVITY_LAUNCHER"
+}
+
+status_antigravity() {
+    local version="" external="" launcher=false package=null memory_available=false
+    local memory_origin="${AI_MEMORY_SERVER_URL:-http://127.0.0.1:49374}"
+    if [ -x "$ANTIGRAVITY_BINARY" ]; then
+        version="$(jq -r '.version // empty' "$ANTIGRAVITY_ROOT/current/release.json" 2>/dev/null || true)"
+    else
+        external="$(antigravity_external || true)"
+    fi
+    if [ -f "$ANTIGRAVITY_ENTRY" ] && [ -x "$ANTIGRAVITY_LAUNCHER" ]; then
+        launcher=true
+    fi
+    package="$(plan_antigravity 2>/dev/null || printf null)"
+    if command -v ai-memory >/dev/null 2>&1 || [ -x "$LOCAL_BIN/ai-memory" ]; then
+        memory_available=true
+    fi
+    jq -n --arg version "$version" --arg external "$external" \
+        --argjson installed "$(bool_json test -x "$ANTIGRAVITY_BINARY")" \
+        --argjson launcher "$launcher" --argjson package "$package" \
+        --argjson memoryAvailable "$memory_available" \
+        --argjson memoryReachable "$(bool_json curl -fsS --max-time 2 "${memory_origin%/}/healthz")" \
+        --argjson mcp "$(bool_json jq -e '.mcpServers["ai-memory"] | (.disabled != true) and (.serverUrl | type == "string")' "$HOME/.gemini/config/mcp_config.json")" \
+        --argjson hooks "$(bool_json jq -e '.["ai-memory"] | (.enabled != false) and ([.SessionStart,.PreInvocation,.PreToolUse,.PostToolUse,.Stop] | all(type == "array" and length > 0))' "$HOME/.gemini/config/hooks.json")" \
+        '{installed:$installed, version:($version | select(length>0) // null), launcher:$launcher, package:$package,
+          externalInstall:($external | select(length>0) // null),
+          memory:{available:$memoryAvailable, serverReachable:$memoryReachable, mcpConfigured:$mcp, hooksConfigured:$hooks}}'
+}
+
+install_antigravity() (
+    local archive="${1:-$(antigravity_download_path)}" plan version release_dir external
+    if [ "${1:-}" = "--dry-run" ] || [ "${PZ_DRY_RUN:-0}" = 1 ]; then
+        plan_antigravity
+        return
+    fi
+    if [ -e "$ANTIGRAVITY_ENTRY" ] || [ -L "$ANTIGRAVITY_ENTRY" ]; then
+        if [ -L "$ANTIGRAVITY_ENTRY" ] || ! grep -q '^X-PhaseZero-Managed=true$' "$ANTIGRAVITY_ENTRY"; then
+            pz_error "Atalho existente fora da gestão do PhaseZero: $ANTIGRAVITY_ENTRY"
+            return 1
+        fi
+    fi
+    if [ ! -x "$ANTIGRAVITY_BINARY" ] && external="$(antigravity_external)"; then
+        pz_info "Antigravity já instalado: $external"
+        configure_antigravity
+        return
+    fi
+    plan="$(antigravity_archive plan)" || return
+    version="$(jq -er .version <<< "$plan")" || return
+    release_dir="$ANTIGRAVITY_ROOT/$version"
+    if [ ! -x "$release_dir/app/antigravity" ] && [ ! -f "$archive" ]; then
+        plan_antigravity
+        pz_error "Baixe o pacote oficial manualmente e importe o arquivo: $archive"
+        return 2
+    fi
+    mkdir -p "$ANTIGRAVITY_ROOT"
+    exec 9>"$ANTIGRAVITY_ROOT/install.lock"
+    flock -n 9 || { pz_error "Importação do Antigravity em andamento"; return 1; }
+    if [ ! -x "$release_dir/app/antigravity" ]; then
+        antigravity_archive install "$archive" "$ANTIGRAVITY_ROOT" || return
+        pz_record_created antigravity "$release_dir"
+    fi
+    if ! jq -e --argjson plan "$plan" '. == $plan' "$release_dir/release.json" >/dev/null 2>&1; then
+        pz_error "Instalação existente sem registro de origem válido: $release_dir"
+        return 1
+    fi
+    if [ "$(readlink "$ANTIGRAVITY_ROOT/current" || true)" != "$version" ]; then
+        ln -sfnT -- "$version" "$ANTIGRAVITY_ROOT/current" || return
+    fi
+    write_antigravity_launcher
+    pz_desktop_write_entry "$ANTIGRAVITY_ENTRY" web.ai <<EOF
+[Desktop Entry]
+Type=Application
+Name=Google Antigravity
+Exec="$ANTIGRAVITY_LAUNCHER" %U
+Icon=applications-development
+Terminal=false
+Categories=Development;
+EOF
+    configure_antigravity
+)
 
 claude_arch() {
     case "$(uname -m)" in
@@ -166,8 +311,25 @@ EOF
     chmod 0644 "$APPLICATIONS_DIR/qwen-code-desktop.desktop"
 }
 
+# Instalação gerenciada pelo PhaseZero só quando nenhum outro canal já
+# entrega o app (pacote/AUR, Flatpak, AppImage, script de outro projeto).
+# Retorna 0 quando outro canal já tem o app e a instalação deve ser pulada.
+foreign_desktop_app() {
+    local label="$1"; shift
+    local hit=""
+    hit="$(pz_app_already_installed "$@")" || return 1
+    [ "${PZ_ALLOW_DUPLICATE:-0}" = "1" ] && return 1
+    pz_info "$label já instalado fora do PhaseZero (${hit//$'\t'/: }); nada será instalado. Atualize/remova pelo canal que o instalou."
+    return 0
+}
+
 install_qwen() {
     pz_check_deps curl jq sha256sum
+    if [ ! -x "$QWEN_ROOT/current/Qwen-Code-Desktop-x86_64.AppImage" ] &&
+        foreign_desktop_app "Qwen Code Desktop" --name "Qwen Code" --bin qwen-code-desktop \
+            --pacman qwen-code-desktop --appimage 'Qwen-Code-Desktop*.AppImage' --desktop-exec qwen-code-desktop; then
+        return 0
+    fi
     [ "$(uname -m)" = "x86_64" ] || {
         pz_error "Qwen Code Desktop official AppImage supports x86_64 only"
         return 1
@@ -254,10 +416,22 @@ read_claude_metadata() {
 
     gpg --batch --yes --dearmor --output "$keyring" "$key"
     download_atomic "$CLAUDE_REPO_BASE/dists/stable/InRelease" "$inrelease"
-    gpgv --keyring "$keyring" --output "$release" "$inrelease" >/dev/null 2>&1 || {
-        pz_error "Anthropic repository signature verification failed"
+    if ! gpgv --keyring "$keyring" --output "$release" "$inrelease" >/dev/null 2>&1; then
+        # Never consume unverified output. Verify the detached signature independently.
+        release="$work/Release.detached"
+        download_atomic "$CLAUDE_REPO_BASE/dists/stable/Release" "$release"
+        download_atomic "$CLAUDE_REPO_BASE/dists/stable/Release.gpg" "$work/Release.gpg"
+        gpgv --keyring "$keyring" "$work/Release.gpg" "$release" >/dev/null 2>&1 || {
+            pz_error "Anthropic repository signature verification failed"
+            return 1
+        }
+    fi
+    local expires
+    expires="$(sed -n 's/^Valid-Until: //p' "$release")"
+    if [ -n "$expires" ] && ! [ "$(date -d "$expires" +%s)" -gt "$(date +%s)" ]; then
+        pz_error "Índice da Anthropic expirado ou inválido."
         return 1
-    }
+    fi
 
     package_hash="$(
         awk -v target="$packages_rel" '
@@ -307,9 +481,41 @@ read_claude_metadata() {
     IFS=$'\t' read -r CLAUDE_VERSION CLAUDE_FILENAME CLAUDE_SIZE CLAUDE_SHA256 <<< "$record"
 }
 
+CLAUDE_PORTABLE="$HOME/.local/opt/claude-desktop"
+CLAUDE_ENTRY="$APPLICATIONS_DIR/com.anthropic.Claude.desktop"
+
+claude_portable() {
+    [ ! -e "$CLAUDE_ROOT/current" ] && [ ! -L "$CLAUDE_ROOT/current" ] &&
+        [ ! -L "$CLAUDE_PORTABLE" ] && [ -x "$CLAUDE_PORTABLE/usr/bin/claude-desktop" ] &&
+        [ "$(realpath "$CLAUDE_PORTABLE/usr/bin/claude-desktop")" = "$CLAUDE_PORTABLE/usr/lib/claude-desktop/claude-desktop" ] &&
+        grep -Fxq 'X-EmuAtlas-Managed=true' "$CLAUDE_ENTRY" &&
+        grep -Fxq "Exec=$CLAUDE_PORTABLE/usr/bin/claude-desktop %U" "$CLAUDE_ENTRY"
+}
+
+# Read package.json from Electron's ASAR without executing the installed app.
+claude_portable_version() {
+    python3 - "$1/usr/lib/claude-desktop/resources/app.asar" <<'PYTHON'
+import json, re, struct, sys
+with open(sys.argv[1], "rb") as stream:
+    _, size, _, length = struct.unpack("<IIII", stream.read(16))
+    if not 0 < length <= size <= 32 * 1024 * 1024:
+        sys.exit("Invalid Claude ASAR header")
+    entry = json.loads(stream.read(length))["files"]["package.json"]
+    if not 0 < entry["size"] <= 1024 * 1024:
+        sys.exit("Invalid Claude package metadata")
+    stream.seek(8 + size + int(entry["offset"]))
+    version = json.loads(stream.read(entry["size"]))["version"]
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", version):
+        sys.exit("Invalid Claude version")
+    print(version)
+PYTHON
+}
+
 installed_claude_version() {
     if [ -L "$CLAUDE_ROOT/current" ] && [ -f "$CLAUDE_ROOT/current/version" ]; then
         cat "$CLAUDE_ROOT/current/version"
+    elif claude_portable; then
+        claude_portable_version "$CLAUDE_PORTABLE"
     elif [ -f "$CLAUDE_STATE" ]; then
         jq -r '.version // empty' "$CLAUDE_STATE" 2>/dev/null
     fi
@@ -337,6 +543,10 @@ record_foreign_claude_launcher() {
 }
 
 claude_running_pids() {
+    if claude_portable; then
+        pgrep -x claude-desktop || true
+        return
+    fi
     pgrep -f -- "$CLAUDE_ROOT/versions/[^ ]*/app/claude-desktop( |$)" 2>/dev/null || true
 }
 
@@ -352,7 +562,9 @@ check_claude() {
     fi
     jq -n --arg installed "$installed" --arg latest "$CLAUDE_VERSION" --argjson available "$available" \
         --argjson running "$([ -n "$(claude_running_pids)" ] && echo true || echo false)" \
-        '{installed:$installed,latest:$latest,available:$available,running:$running,source:"official-anthropic-apt",signatureVerified:true}'
+        --arg url "$CLAUDE_REPO_BASE/$CLAUDE_FILENAME" --arg size "$CLAUDE_SIZE" --arg sha "$CLAUDE_SHA256" \
+        '{installed:$installed,latest:$latest,available:$available,running:$running,source:"official-anthropic-apt",
+          signatureVerified:true,downloadUrl:$url,sizeBytes:($size|tonumber),sha256:$sha}'
 }
 
 write_claude_launcher() {
@@ -426,10 +638,23 @@ prune_claude_versions() {
     )
 }
 
-install_claude() {
+install_claude() (
+    if [ -z "$(installed_claude_version || true)" ] &&
+        foreign_desktop_app "Claude Desktop" --name Claude --bin claude-desktop \
+            --pacman claude-desktop --flatpak com.anthropic.Claude \
+            --appimage 'Claude*.AppImage' --desktop-exec claude-desktop; then
+        return 0
+    fi
     pz_check_deps bsdtar curl gpg gpgv jq sha256sum
-    local work deb ar_dir extracted stage final current_link installed
-    work="$(mktemp -d)"
+    local work deb ar_dir extracted stage final current_link installed portable=false
+    if claude_portable; then
+        portable=true
+        exec 9>"$HOME/.local/opt/.claude-update.lock"
+        flock -n 9 || { pz_error "Outra atualização em andamento."; return 1; }
+        work="$(mktemp -d "$HOME/.local/opt/.claude-update.XXXXXXXX")"
+    else
+        work="$(mktemp -d)"
+    fi
     trap 'rm -rf -- "${work:?}"' EXIT
     read_claude_metadata "$work"
     installed="$(installed_claude_version || true)"
@@ -444,10 +669,36 @@ install_claude() {
         return 0
     fi
 
+    if [ "$portable" = true ]; then
+        [ -n "$installed" ] || { pz_error "Versão local desconhecida."; return 1; }
+        if [ "$(printf '%s\n' "$installed" "$CLAUDE_VERSION" | sort -V | tail -1)" = "$installed" ]; then
+            pz_info "Claude Desktop $installed já está atualizado."
+            return 0
+        fi
+        if [ -n "$(claude_running_pids)" ]; then
+            pz_error "Saia do Claude Desktop e clique em Atualizar novamente."
+            return 1
+        fi
+    fi
+
     deb="$CLAUDE_CACHE/$(basename "$CLAUDE_FILENAME")"
     if [ -f "$deb" ] && ! verify_size_hash "$deb" "$CLAUDE_SIZE" "$CLAUDE_SHA256"; then
         pz_warn "discarding invalid cached Claude package"
         rm -f "$deb"
+    fi
+    if [ ! -f "$deb" ]; then
+        local manual="$HOME/Downloads/${CLAUDE_FILENAME##*/}"
+        if [ -f "$manual" ]; then
+            verify_size_hash "$manual" "$CLAUDE_SIZE" "$CLAUDE_SHA256"
+            deb="$manual"
+        elif [ "$CLAUDE_SIZE" -gt 70000000 ]; then
+            local policy
+            policy="$(folego downloads check --json 2>/dev/null || true)"
+            if ! jq -e '.ok == true and .exempt == true' <<< "$policy" >/dev/null; then
+                pz_error "Baixe $CLAUDE_REPO_BASE/$CLAUDE_FILENAME em $manual e tente novamente ($CLAUDE_SIZE bytes, SHA-256 $CLAUDE_SHA256)."
+                return 1
+            fi
+        fi
     fi
     if [ ! -f "$deb" ]; then
         pz_info "downloading official Claude Desktop $CLAUDE_VERSION"
@@ -457,7 +708,7 @@ install_claude() {
 
     ar_dir="$work/ar"
     extracted="$work/extracted"
-    mkdir -p "$ar_dir" "$extracted" "$CLAUDE_ROOT/versions"
+    mkdir -p "$ar_dir" "$extracted"
     bsdtar -xf "$deb" -C "$ar_dir"
     local data_archive
     data_archive="$(find "$ar_dir" -maxdepth 1 -name 'data.tar.*' -type f -print -quit)"
@@ -470,12 +721,29 @@ install_claude() {
         pz_error "official Claude package has no executable"
         return 1
     }
-    if ldd "$extracted/usr/lib/claude-desktop/claude-desktop" | grep -q 'not found'; then
+    if ! ldd "$extracted/usr/lib/claude-desktop/claude-desktop" > "$work/ldd.log" ||
+        grep -q 'not found' "$work/ldd.log"; then
         pz_error "Claude Desktop has unresolved host libraries"
         ldd "$extracted/usr/lib/claude-desktop/claude-desktop" | grep 'not found' >&2
         return 1
     fi
 
+    if [ "$portable" = true ]; then
+        local backup="$HOME/.local/opt/.claude-backup-$installed"
+        if [ -e "$backup" ] || [ -L "$backup" ] ||
+            [ "$(realpath "$extracted/usr/bin/claude-desktop")" != "$extracted/usr/lib/claude-desktop/claude-desktop" ] ||
+            [ "$(claude_portable_version "$extracted")" != "$CLAUDE_VERSION" ] ||
+            ! claude_portable || [ -n "$(claude_running_pids)" ]; then
+            pz_error "Confira o pacote, o backup $backup e se o Claude está fechado."
+            return 1
+        fi
+        mv -T --no-clobber "$extracted" "$backup"
+        [ ! -e "$extracted" ] || return 1
+        mv --exchange -T "$backup" "$CLAUDE_PORTABLE"
+        pz_info "Claude Desktop $CLAUDE_VERSION instalado. Abra pelo atalho habitual. Backup em $backup"
+        return 0
+    fi
+    mkdir -p "$CLAUDE_ROOT/versions"
     stage="$CLAUDE_ROOT/versions/.${CLAUDE_VERSION}.stage.$$"
     final="$CLAUDE_ROOT/versions/$CLAUDE_VERSION"
     rm -rf "$stage"
@@ -518,7 +786,7 @@ install_claude() {
             notify-send --app-name=PhaseZero "Claude Desktop atualizado" \
                 "Versão $CLAUDE_VERSION instalada. Feche e abra o Claude para usar." >/dev/null 2>&1 || true
     fi
-}
+)
 
 launch_claude() {
     [ -x "$LOCAL_BIN/claude-desktop" ] || {
@@ -850,11 +1118,32 @@ desktop_status() {
         qwen_version="$(jq -r '.version // empty' "$QWEN_STATE" 2>/dev/null || true)"
         qwen_sha256="$(jq -r '.sha256 // empty' "$QWEN_STATE" 2>/dev/null || true)"
     fi
+    local claude_external="" qwen_external=""
+    local portable=false binary="$CLAUDE_ROOT/current/app/claude-desktop"
+    local launcher="$LOCAL_BIN/claude-desktop" entry="$APPLICATIONS_DIR/claude-desktop.desktop"
+    if claude_portable; then
+        portable=true
+        binary="$CLAUDE_PORTABLE/usr/lib/claude-desktop/claude-desktop"
+        launcher="$CLAUDE_PORTABLE/usr/bin/claude-desktop"
+        entry="$CLAUDE_ENTRY"
+    elif [ ! -x "$binary" ]; then
+        claude_external="$(pz_app_already_installed --name Claude --bin claude-desktop \
+            --pacman claude-desktop --flatpak com.anthropic.Claude --appimage 'Claude*.AppImage' \
+            --desktop-exec claude-desktop 2>/dev/null || true)"
+    fi
+    if [ ! -x "$QWEN_ROOT/current/Qwen-Code-Desktop-x86_64.AppImage" ]; then
+        qwen_external="$(pz_app_already_installed --name "Qwen Code" --bin qwen-code-desktop \
+            --pacman qwen-code-desktop --appimage 'Qwen-Code-Desktop*.AppImage' \
+            --desktop-exec qwen-code-desktop 2>/dev/null || true)"
+    fi
     jq -n \
+        --arg claudeExternal "${claude_external//$'\t'/: }" \
+        --arg qwenExternal "${qwen_external//$'\t'/: }" \
+        --argjson portable "$portable" \
         --arg claudeVersion "$claude_version" \
-        --arg claudeBinary "$CLAUDE_ROOT/current/app/claude-desktop" \
-        --arg claudeLauncher "$LOCAL_BIN/claude-desktop" \
-        --arg claudeDesktopEntry "$APPLICATIONS_DIR/claude-desktop.desktop" \
+        --arg claudeBinary "$binary" \
+        --arg claudeLauncher "$launcher" \
+        --arg claudeDesktopEntry "$entry" \
         --arg codexStatus "$codex_status" \
         --arg codexInstalled "$codex_installed" \
         --arg codexCandidate "$codex_candidate" \
@@ -864,10 +1153,10 @@ desktop_status() {
         --arg qwenBinary "$QWEN_ROOT/current/Qwen-Code-Desktop-x86_64.AppImage" \
         --arg qwenLauncher "$LOCAL_BIN/qwen-code-desktop" \
         --arg qwenConfigDir "$QWEN_CONFIG_DIR" \
-        --argjson claudeInstalled "$([ -x "$CLAUDE_ROOT/current/app/claude-desktop" ] && echo true || echo false)" \
-        --argjson claudeLauncherOk "$([ -x "$LOCAL_BIN/claude-desktop" ] && echo true || echo false)" \
+        --argjson claudeInstalled "$([ -x "$binary" ] && echo true || echo false)" \
+        --argjson claudeLauncherOk "$([ -x "$launcher" ] && echo true || echo false)" \
         --argjson claudeLauncherManaged "$(claude_launcher_managed && echo true || echo false)" \
-        --argjson claudeDesktopEntryOk "$([ -f "$APPLICATIONS_DIR/claude-desktop.desktop" ] && echo true || echo false)" \
+        --argjson claudeDesktopEntryOk "$([ -f "$entry" ] && echo true || echo false)" \
         --argjson qwenInstalled "$([ -x "$QWEN_ROOT/current/Qwen-Code-Desktop-x86_64.AppImage" ] && echo true || echo false)" \
         --argjson repairedReady "$repaired_ready" \
         --argjson codexCli "$codex_cli" \
@@ -880,6 +1169,7 @@ desktop_status() {
           schemaVersion: 2,
           claudeDesktop: {
             installed: $claudeInstalled,
+            portable: $portable,
             version: $claudeVersion,
             binary: $claudeBinary,
             launcher: $claudeLauncher,
@@ -888,7 +1178,8 @@ desktop_status() {
             desktopEntry: $claudeDesktopEntry,
             desktopEntryOk: $claudeDesktopEntryOk,
             source: "official-anthropic-apt",
-            userScoped: true
+            userScoped: true,
+            externalInstall: (if $claudeExternal == "" then null else $claudeExternal end)
           },
           qwenCodeDesktop: {
             installed: $qwenInstalled,
@@ -899,7 +1190,8 @@ desktop_status() {
             configDir: $qwenConfigDir,
             source: "official-qwen-github-release",
             userScoped: true,
-            secretsManaged: false
+            secretsManaged: false,
+            externalInstall: (if $qwenExternal == "" then null else $qwenExternal end)
           },
           codexDesktop: {
             installedVersion: $codexInstalled,
@@ -976,6 +1268,19 @@ main() {
         check-claude) check_claude ;;
         install-qwen|update-qwen) install_qwen ;;
         launch-qwen) shift; launch_qwen "$@" ;;
+        plan-antigravity) plan_antigravity "${2:-}" ;;
+        verify-antigravity) antigravity_archive verify "${2:-$(antigravity_download_path)}" ;;
+        install-antigravity) shift; install_antigravity "$@" ;;
+        configure-antigravity) configure_antigravity ;;
+        status-antigravity) status_antigravity ;;
+        launch-antigravity)
+            if [ ! -x "$ANTIGRAVITY_BINARY" ] || [ ! -x "$ANTIGRAVITY_LAUNCHER" ]; then
+                pz_error "Execute pz ai desktop install-antigravity para preparar o aplicativo e o atalho."
+                return 1
+            fi
+            shift
+            exec "$ANTIGRAVITY_LAUNCHER" "$@"
+            ;;
         codex-guard-once) codex_guard_once ;;
         codex-guard-watch) codex_guard_watch ;;
         repair-codex) repair_codex ;;

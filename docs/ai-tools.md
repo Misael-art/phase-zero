@@ -35,6 +35,7 @@ Escopo: integrações opcionais. Nenhuma chave real entra no repositório.
 | `oh-my-openagent` (OMO) | Linux: `bunx oh-my-openagent install --no-tui --platform=opencode` (exige Bun; provider-agnostic por padrão, telemetria off) | `bunx oh-my-openagent doctor --platform=opencode --json` (`exitCode 0`) | Plugin registrado em `~/.config/opencode/opencode.jsonc`; `oh-my-openagent.json` com agentes/categorias; providers via `PZ_OMO_*` | `linux/pz ai omo disable` (desregistra) ou `uninstall` (remove config) |
 | `openclaw` | Linux: `npm install -g --prefix <root> openclaw@latest` | `openclaw --version`, `openclaw doctor` | Linux: baseline non-interactive, MCP, ai-memory hooks; daemon guiado via `openclaw onboard --install-daemon` | Remove pacote/prefixo/PATH gerenciado |
 | `rtk` | Windows: release GitHub; Linux: release GitHub `rtk-*-linux-*.tar.gz` com SHA-256 de `checksums.txt` | `rtk --version` | `rtk init`, `rtk gain`; no Linux via `linux/pz ai setup rtk` | Remove binario gerenciado em `~/.local/bin` |
+| `antigravity` | Linux: importa o arquivo oficial do Antigravity App após download manual | Tamanho e CRC32C publicados pelo Google Cloud Storage, mais status do aplicativo e da configuração ai-memory | MCP e hooks nativos do ai-memory. Login no navegador pelo Google | Instalado no diretório de dados do usuário e registrado no ledger |
 | `antigravity-workflows` | Sem binário | Arquivos locais | Gera `.antigravity/workflows/*.md` | Manual, para preservar edições |
 | `hermes-agent` | Linux/WSL2 + `install.sh --skip-setup --non-interactive` oficial | `hermes --version`, `hermes doctor` | Linux: MCP em `~/.hermes/config.yaml`; provider/login via `hermes setup --portal` ou `hermes model` | Manual, preserva `~/.hermes` |
 | `hermes-desktop` | Manual | Detecta caminhos comuns | Manual | Não remove artefato não gerenciado |
@@ -68,6 +69,44 @@ Exemplos:
 ## Linux / SteamOS-like host
 
 Entrada: `linux/pz ai`.
+
+### Google Antigravity App
+
+Na Central de Controle, abra **IA & Dev → Ver Antigravity** ou busque
+**Google Antigravity** em **Aplicativos**. Use **Baixar pacote oficial**
+para baixar pelo navegador. Se já tiver o arquivo, use **Já tenho o
+pacote**. A Central reconhece o pacote completo na pasta de downloads,
+mostra a prévia e confere a integridade ao importar.
+
+O mesmo detalhe oferece **Abrir Antigravity**, **Configurar ai-memory**
+ou **Reparar atalho**, conforme o que encontrar no host. O indicador da
+memória mostra a configuração dos hooks e do MCP e a resposta do serviço.
+
+No terminal, `linux/pz ai menu` também oferece **Google Antigravity**.
+O plano informa o endereço oficial para sua arquitetura, a versão, o
+tamanho, o CRC32C e o caminho esperado.
+
+```bash
+linux/pz ai desktop plan-antigravity
+linux/pz ai desktop verify-antigravity "$HOME/Downloads/Antigravity.tar.gz"
+linux/pz ai desktop install-antigravity "$HOME/Downloads/Antigravity.tar.gz"
+linux/pz ai desktop status-antigravity
+linux/pz ai desktop launch-antigravity
+```
+
+O instalador reutiliza o serviço ai-memory do PhaseZero e aplica o adaptador
+upstream `antigravity-cli` aos arquivos compartilhados pelo App e pelo CLI,
+`~/.gemini/config/mcp_config.json` e `~/.gemini/config/hooks.json`. Em host
+sem ai-memory, execute `linux/pz ai memory install`. Para corrigir apenas a
+configuração, execute `linux/pz ai desktop configure-antigravity`.
+
+No App, conclua **Sign in** no navegador e abra seu projeto. Em
+**Customizations → Installed → MCP Servers**, confirme que `ai-memory`
+conectou. Para registrar a memória no escopo da pasta, comece a conversa
+a partir do projeto em modo **Local**. Use o App para confirmar a sessão
+Google e a execução dos hooks.
+
+### Outros comandos de IA no Linux
 
 ```bash
 linux/pz ai status

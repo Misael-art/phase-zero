@@ -1,7 +1,9 @@
 """Memory journey embedded in the existing AI page; execution stays in catalog."""
 from dataclasses import replace
+from pathlib import Path
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QFrame, QGridLayout, QInputDialog, QLabel, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (QFileDialog, QFrame, QGridLayout, QInputDialog, QLabel, QPushButton,
+                               QVBoxLayout, QWidget)
 
 from ..widgets import SectionHeader
 
@@ -16,6 +18,7 @@ BUTTONS = {
         ("scope-add", "Adicionar projeto"), ("device-add", "Cadastrar dispositivo"),
         ("github", "Conectar GitHub"), ("github-create", "Criar destino privado"),
         ("github-login", "Entrar no GitHub"),
+        ("practices-setup", "Criar assinatura de práticas"), ("practices-trust", "Usar práticas de outro PC"),
         ("github-open-backups", "Backups no GitHub"),
         ("github-remove", "Desvincular GitHub"), ("device-remove", "Desvincular dispositivo"),
         ("scope-remove", "Parar compartilhamento"), ("settings", "Frequência e retenção"),
@@ -23,6 +26,7 @@ BUTTONS = {
         ("backup", "Backup completo agora"), ("verify", "Verificar backup"),
         ("restore", "Restaurar backup"), ("key-export", "Guardar recuperação"),
         ("key-import", "Cadastrar outro host"), ("resolve", "Resolver conflitos"),
+        ("curate", "Curar memorial"), ("curate-apply", "Revisar proposta"),
     )},
 }
 
@@ -37,6 +41,7 @@ class MemoryCard(QFrame):
         self.setProperty("cardRole", "memory")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(16, 14, 16, 14)
+        layout.setAlignment(Qt.AlignTop)
         layout.addWidget(SectionHeader("Memória dos agentes", "Conhecimento entre hosts · backups privados por equipamento"))
         self.state = QLabel("Verificando memória…")
         self.state.setObjectName("memoryState")
@@ -48,6 +53,18 @@ class MemoryCard(QFrame):
         self.details.setTextFormat(Qt.PlainText)
         self.details.setObjectName("sectionCaption")
         layout.addWidget(self.details)
+        self.checklist = QLabel("")
+        self.checklist.setWordWrap(True)
+        self.checklist.setTextFormat(Qt.PlainText)
+        self.checklist.setObjectName("memoryChecklist")
+        self.checklist.setAccessibleName("O que falta para a memória ficar pronta")
+        layout.addWidget(self.checklist)
+        self.next_step = QPushButton("Próximo passo")
+        self.next_step.setObjectName("primaryButton")
+        self.next_step.setProperty("memoryRole", "next-step")
+        self.next_step.clicked.connect(self.run_next_step)
+        self.next_step.setVisible(False)
+        layout.addWidget(self.next_step)
         self.targets = QLabel("")
         self.targets.setWordWrap(True)
         self.targets.setTextFormat(Qt.PlainText)
@@ -57,6 +74,7 @@ class MemoryCard(QFrame):
         advanced = QWidget()
         extra = QGridLayout(advanced)
         extra.setContentsMargins(0, 0, 0, 0)
+        curation = QGridLayout()
         for index, (name, (action_id, title)) in enumerate(BUTTONS.items()):
             action = page.by_id.get(action_id)
             if action is None:
@@ -75,6 +93,11 @@ class MemoryCard(QFrame):
             elif name == "scope-add":
                 button.clicked.disconnect()
                 button.clicked.connect(self.enroll_project)
+            elif name in {"curate", "curate-apply"}:
+                button.clicked.disconnect()
+                button.clicked.connect(self.select_memorial if name == "curate" else self.review_curation)
+                curation.addWidget(button, 0, 0 if name == "curate" else 1)
+                continue
             elif name in {"device-remove", "scope-remove"}:
                 button.clicked.disconnect()
                 button.clicked.connect(lambda _checked=False, selected=name: self.remove_selected(selected))
@@ -86,18 +109,46 @@ class MemoryCard(QFrame):
                 row, column = position // 2, position % 2
             grid.addWidget(button, row, column)
         layout.addLayout(main)
+        layout.addWidget(SectionHeader("Curadoria do memorial"))
+        self.curation_status = QLabel("Selecione um memorial.md para gerar uma proposta de revisão.")
+        self.curation_status.setObjectName("sectionCaption")
+        self.curation_status.setAccessibleName("Estado da curadoria")
+        self.curation_status.setTextFormat(Qt.PlainText)
+        self.curation_status.setWordWrap(True)
+        layout.addWidget(self.curation_status)
+        layout.addLayout(curation)
         self.advanced = advanced
         advanced.setVisible(page._advanced_mode)
         page._technical_widgets.append(advanced)
         # Destination setup belongs in the normal journey, not hidden in advanced mode.
-        for name in ("scope-add", "device-add", "github", "github-login", "automatic-on", "automatic-off", "key-export"):
+        journey = ("scope-add", "device-add", "github", "github-login", "automatic-on", "automatic-off", "key-export",
+                   "practices-setup", "practices-trust")
+        for name in journey:
             extra.removeWidget(self.buttons[name])
         setup = QGridLayout()
-        for index, name in enumerate(("scope-add", "device-add", "github", "github-login", "automatic-on", "automatic-off", "key-export")):
+        for index, name in enumerate(journey):
             setup.addWidget(self.buttons[name], index // 2, index % 2)
         layout.addLayout(setup)
         layout.addWidget(advanced)
         self.apply_buttons()
+
+    def select_memorial(self):
+        initial = Path(__file__).resolve().parents[3] / "assets/agent-skills/memorial.md"
+        path, _ = QFileDialog.getOpenFileName(self, "Selecionar memorial", str(initial), "Memorial (memorial.md)")
+        if path:
+            self.request_curation_action("curate", "{path}", path)
+
+    def review_curation(self):
+        report_id = (self.payload or {}).get("curation", {}).get("id")
+        if report_id:
+            self.request_curation_action("curate-apply", "{id}", report_id)
+
+    def request_curation_action(self, name, placeholder, value):
+        action = self.page.by_id["ai.memory-" + name]
+        self.page.action_requested.emit(replace(action,
+            args=tuple(value if part == placeholder else part for part in action.args),
+            preview_args=tuple(value if part == placeholder else part for part in action.preview_args),
+            parameters=()))
 
     def resolve_selected(self):
         conflicts = (self.payload or {}).get("conflicts", [])
@@ -141,6 +192,47 @@ class MemoryCard(QFrame):
             self.page.action_requested.emit(replace(action,
                 args=tuple(selected["id"] if x == "{id}" else x for x in action.args), parameters=()))
 
+    _STEP_MARKS = {"done": "✓", "pending": "●", "needs-user": "●", "attention": "!", "blocked": "✕"}
+    # readiness actions → buttons that already own the parameter dialog.
+    _STEP_BUTTONS = {"install": "install", "repair": "repair", "sync": "sync", "practices-setup": "practices-setup",
+                     "practices-trust": "practices-trust",
+                     "github-login": "github-login", "github-create": "github-create", "device-add": "device-add",
+                     "key-export": "key-export", "automatic-on": "automatic-on"}
+
+    def render_readiness(self, readiness):
+        steps = (readiness or {}).get("steps") or []
+        lines = []
+        for item in steps:
+            mark = self._STEP_MARKS.get(item.get("state"), "●")
+            suffix = " (opcional)" if item.get("optional") and item.get("state") != "done" else ""
+            lines.append(f"{mark} {item.get('title')}{suffix}: {item.get('detail')}")
+        self.checklist.setText("\n".join(lines))
+        self.checklist.setVisible(bool(lines))
+        target = next((s for s in steps if s.get("id") == (readiness or {}).get("next")), None)
+        button = self.buttons.get(self._STEP_BUTTONS.get((readiness or {}).get("nextAction") or "", ""))
+        self._next_button = button if target else None
+        if target and button is not None:
+            self.next_step.setText(f"Próximo passo: {target.get('title')}")
+            self.next_step.setToolTip(str(target.get("detail") or ""))
+        self.next_step.setVisible(self._next_button is not None)
+
+    def parameter_defaults(self, action):
+        """Host-specific suggestions so a lay user only confirms."""
+        steps = ((self.payload or {}).get("readiness") or {}).get("steps") or []
+        if action.id == "ai.memory-github-create":
+            suggestion = next((s.get("suggestion") for s in steps if s.get("id") == "destination"), None)
+            return {"repository": suggestion} if suggestion else None
+        if action.id == "ai.memory-key-export":
+            from PySide6.QtCore import QStandardPaths
+            documents = QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation) or str(Path.home())
+            return {"path": str(Path(documents) / "phasezero-memoria-recuperacao.gpg")}
+        return None
+
+    def run_next_step(self):
+        button = getattr(self, "_next_button", None)
+        if button is not None and button.isEnabled():
+            button.click()
+
     def fetch(self):
         action = self.page.by_id.get(STATUS_ID)
         if action:
@@ -166,6 +258,7 @@ class MemoryCard(QFrame):
             self.details.setText(self.details.text() + " Use Reparar para preparar sincronizador oficial.")
         if payload.get("conflicts"):
             self.details.setText(self.details.text() + f" {len(payload['conflicts'])} conflito(s) preservado(s) para revisão.")
+        self.render_readiness(payload.get("readiness"))
         rows = []
         results = {r["id"]: r for r in payload.get("sync", {}).get("targets", [])}
         for target in ([{"id": "github", "label": "GitHub privado"}] if payload.get("github") else []) + payload.get("devices", []):
@@ -181,16 +274,32 @@ class MemoryCard(QFrame):
                 state = "desconectado"
             rows.append(f"{target.get('label', 'Dispositivo')}: {state} · backup verificado: {backup.get('verifiedAt', 'ainda não')}")
         self.targets.setText("\n".join(rows) or "Cadastre dispositivo ou repositório privado para proteger memória.")
+        report = payload.get("curation") or {}
+        if report:
+            count = report.get("findings", 0)
+            outcome = ("Alterações aplicadas ao memorial local." if report.get("applied") else
+                       "Um achado para revisar." if count == 1 else
+                       f"{count} achados para revisar." if count else
+                       "A revisão não identificou achados com evidência.")
+            self.curation_status.setText(f"{outcome} {report['provider']} · {report['model']}")
+        else:
+            self.curation_status.setText("Selecione um memorial.md para gerar uma proposta de revisão.")
+        if payload.get("curationRunning"):
+            self.curation_status.setText("Curadoria em andamento em outra operação.")
         self.apply_buttons()
 
     def failed(self):
         self.payload = None
         self.state.setText("Estado da memória indisponível. Atualize estado para continuar.")
+        self.render_readiness(None)
+        self.curation_status.setText("Estado da curadoria indisponível. Atualize para consultar propostas.")
         self.apply_buttons()
 
     def apply_buttons(self):
         payload = self.payload or {}
-        idle = not self.page._operation_running and not payload.get("operationRunning", False)
+        report = payload.get("curation") or {}
+        review_pending = bool(report.get("findings") and not report.get("applied"))
+        curation_primary = "curate-apply" if review_pending else "curate"
         for name, button in self.buttons.items():
             enabled = self.payload is not None
             if name == "install":
@@ -207,6 +316,8 @@ class MemoryCard(QFrame):
                 enabled = payload.get("automatic") is True
             elif name == "resolve":
                 enabled = bool(payload.get("conflicts"))
+            elif name == "curate-apply":
+                enabled = review_pending
             elif name == "scope-add":
                 enabled = payload.get("service") == "active"
             elif name == "scope-remove":
@@ -219,6 +330,18 @@ class MemoryCard(QFrame):
                 enabled = bool(payload.get("github"))
             elif name in {"verify", "restore", "key-export"}:
                 enabled = bool(payload.get("keyConfigured"))
-            button.setEnabled(bool((idle or name == "portability-status" and not self.page._operation_running) and enabled))
+            elif name in {"practices-setup", "practices-trust"}:
+                enabled = payload.get("service") == "active"
+            is_curation = name in {"curate", "curate-apply"}
+            if is_curation:
+                style = "primaryButton" if name == curation_primary else "secondaryButton"
+                if button.objectName() != style:
+                    button.setObjectName(style)
+                    button.style().unpolish(button)
+                    button.style().polish(button)
+            busy = payload.get("curationRunning" if is_curation else "operationRunning")
+            button.setEnabled(bool(not self.page._operation_running and (not busy or name == "portability-status") and enabled))
+        if hasattr(self, "_next_button"):
+            self.next_step.setEnabled(bool(self._next_button is not None and self._next_button.isEnabled()))
         self.buttons["install"].setVisible(payload.get("installed") is not True)
         self.buttons["sync"].setVisible(payload.get("installed") is True)

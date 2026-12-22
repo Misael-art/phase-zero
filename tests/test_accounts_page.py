@@ -43,7 +43,9 @@ def _window(qapp):
     host_patcher.start()
     # Start on the accounts page. The default dashboard runs a real system
     # health probe during construction, which would break hermetic UI tests.
-    return MainWindow(ROOT, initial_category="Contas e conexões"), host_patcher
+    window = MainWindow(ROOT, initial_category="Contas e conexões")
+    window.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+    return window, host_patcher
 
 
 def test_credential_vault_path_uses_dpapi_location_on_windows():
@@ -73,6 +75,9 @@ def reject_unmocked_status_probes(monkeypatch, tmp_path):
     # probe during MainWindow construction.
     monkeypatch.setattr("linux.ui_native.pages.linux_hub.LinuxHubPage.reload", lambda _self: None)
     monkeypatch.setattr("linux.ui_native.status_loader.StatusLoader.fetch", reject)
+    yield
+    # Dispose closed windows before their sandbox and the Qt application go away.
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
 def test_accounts_page_keeps_same_provider_accounts_separate_and_rejects_stale_probe(
@@ -331,11 +336,14 @@ def test_hidden_ai_dev_page_probes_only_when_opened(qapp):
             page.status_loader, "fetch",
             side_effect=lambda action_id, args: calls.append((action_id, args)),
         ):
+            accounts = window.registry.page_for("Contas e conexões")
+            accounts.findChild(QPushButton, "jumpToWebPermissions").click()
             page.block_while_running(False)
             assert calls == []
             window.show_category("IA & Dev")
         assert calls == [("ai.status", ["ai", "status"]),
                          ("private.bonsai.status", ["ai", "claude", "bonsai-status"]),
+                         ("ai.desktop.antigravity.status", ["ai", "product-status", "antigravity"]),
                          ("ai.quota.status", ["ai", "quota", "status", "--json"]),
                          ("ai.deepseek-harness-status", ["ai", "deepseek-harness", "status", "--json"]),
                          ("ai.memory-portability-status", ["ai", "memory", "status", "--json"]),
@@ -746,3 +754,46 @@ def test_credential_ui_fails_closed_when_secure_store_is_unavailable(
     finally:
         window.close()
         host_patcher.stop()
+
+
+def test_codex_shortcut_opens_visible_file_permissions_without_expanding_settings(qapp, tmp_path, monkeypatch):
+    from linux.ai.codex_profiles import CodexProfiles
+    from linux.ui_native.main_window import MainWindow
+    from PySide6.QtWidgets import QScrollArea
+
+    for key in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"):
+        monkeypatch.delenv("PZ_CODEX_ACCOUNTS_" + key, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    manager = CodexProfiles()
+    manager.set_web_policy("current", "on")
+    bridge = manager.bridge(manager.get("current"))
+    bridge.opt_in({"experimental", "unofficial", "unsigned", "same-user-boundary", "no-quota-promise"})
+    bridge.paths.core_home.mkdir(exist_ok=True)
+    (bridge.paths.core_home / "config.json").write_text('{"mode":"full"}')
+    bridge.paths.codex_home.mkdir(exist_ok=True)
+    bridge.paths.codex_config.write_text('sandbox_mode = "read-only"\napproval_policy = "on-request"\n')
+    with patch.object(MainWindow, "_host_summary"):
+        window = MainWindow(ROOT, initial_category="Contas Codex")
+    try:
+        window.resize(1120, 720)
+        window.show()
+        QTest.qWait(40)
+        page = window.registry.page_for("Contas e conexões")
+        assert window.stack.currentWidget() == page
+        scroll = page.findChild(QScrollArea)
+        button = page.findChild(QPushButton, "codexProfileWebWrite")
+        settings = page.findChild(QPushButton, "codexProfileWebSettings")
+        assert not settings.isChecked() and button.isVisible()
+        assert scroll.viewport().rect().contains(button.mapTo(scroll.viewport(), button.rect().center()))
+        scroll.verticalScrollBar().setValue(0)
+        page.findChild(QPushButton, "jumpToWebPermissions").click()
+        assert scroll.viewport().rect().contains(button.mapTo(scroll.viewport(), button.rect().center()))
+        bridge.sandbox_set("workspace")
+        page.codex_profiles.refresh()
+        qapp.processEvents()
+        assert "Edição no projeto" in page.findChild(QLabel, "codexProfileFileAccess").text()
+        assert page.findChild(QPushButton, "codexProfileWebRead").isVisible()
+    finally:
+        window.close()
+        window.deleteLater()
+        qapp.sendPostedEvents(None, QEvent.DeferredDelete)

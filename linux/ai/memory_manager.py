@@ -41,6 +41,14 @@ MAX_KNOWLEDGE = 8 * 1024 * 1024
 MAX_EXPANDED = 16 * 1024**3
 FAMILIES = ("concepts", "decisions", "gotchas", "procedures", "notes", "_rules")
 SAFE_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}\Z")
+PRACTICES_PROJECT = "phasezero-development-practices"
+PRACTICES_SCOPE = hashlib.sha256(b"phasezero:development-practices:v1").hexdigest()
+PRACTICES_PATH = "_rules/development-practices.md"
+PRACTICES_SIGNATURE = "\n\n<!-- phasezero-practices-signature\n"
+PRACTICES_REVISION = re.compile(r"<!-- phasezero-practices revision: ([1-9][0-9]{0,8}) -->\n")
+CURATION_ACTIONS = {"curate-plan", "curate", "curate-review", "curate-apply"}
+PRACTICES_CURATOR_UID = "PhaseZero practices curator"
+PRACTICES_SOURCE = ROOT / "assets/agent-skills/memorial.md"
 
 
 class MemoryError(RuntimeError):
@@ -66,7 +74,7 @@ def safe_path(path: Path) -> Path:
     return path
 
 
-def atomic(path: Path, payload: bytes) -> None:
+def atomic(path: Path, payload: bytes, *, expected_sha256: str | None = None) -> None:
     path = safe_path(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd, name = tempfile.mkstemp(prefix=".partial-", dir=path.parent)
@@ -75,6 +83,8 @@ def atomic(path: Path, payload: bytes) -> None:
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
+        if expected_sha256 is not None and (not path.is_file() or digest(safe_path(path)) != expected_sha256):
+            raise MemoryError("source-changed-before-replace")
         os.replace(name, path)
         if os.name != "nt":
             parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
@@ -165,6 +175,16 @@ def locked(path: Path):
                 msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
             else:
                 fcntl.flock(stream, fcntl.LOCK_UN)
+
+
+def operation_running(path: Path) -> bool:
+    if not path.exists():
+        return False
+    try:
+        with locked(path):
+            return False
+    except MemoryError:
+        return True
 
 
 def unpack(archive: Path, destination: Path, limit=MAX_EXPANDED) -> None:
@@ -340,13 +360,7 @@ class Manager:
                 except MemoryError:
                     online = False
             devices.append({**device, "online": online})
-        busy = False
-        if (self.state / "operation.lock").exists():
-            try:
-                with locked(self.state / "operation.lock"):
-                    pass
-            except MemoryError:
-                busy = True
+        busy = operation_running(self.state / "operation.lock")
         if state.get("state") == "running" and not busy:
             state = {**state, "state": "interrupted-retry-required", "ok": False}
         return {"schemaVersion": 1, "ok": True, "installed": installed, "version": version,
@@ -363,6 +377,8 @@ class Manager:
                 "devices": devices, "github": self.config.get("github"),
                 "companionInstalled": Path(self.companion).is_file() or shutil.which(self.companion) is not None,
                 "conflicts": self.conflicts(),
+                "curation": read_json(self.state / "curation" / "latest.json", {}),
+                "curationRunning": operation_running(self.state / "curation" / "operation.lock"),
                 "sync": state, "dataDir": str(self.data), "observedAt": now()}
 
     def conflicts(self):
@@ -501,6 +517,411 @@ class Manager:
         self.save()
         return {"ok": True, "state": "scope-enrolled", "scopeId": scope_id}
 
+    def configure_practices(self, fingerprint, repo_path):
+        fingerprint = (fingerprint or "").upper()
+        if not re.fullmatch(r"[0-9A-F]{40}|[0-9A-F]{64}", fingerprint):
+            raise MemoryError("practices-full-gpg-fingerprint-required")
+        if self.config.get("practicesSigner", fingerprint) != fingerprint:
+            raise MemoryError("practices-signer-change-requires-explicit-migration")
+        keys = run(["gpg", "--batch", "--with-colons", "--list-keys", fingerprint], allowed=(0, 2))
+        primary = next((line.split(":")[9] for line in keys.stdout.decode().splitlines()
+                        if line.startswith("fpr:")), None)
+        if keys.returncode or primary != fingerprint:
+            raise MemoryError("practices-trusted-primary-key-not-found")
+        scope = next((item for item in self.config.get("scopes", []) if item["id"] == PRACTICES_SCOPE), None)
+        if not scope:
+            self.add_scope(PRACTICES_PROJECT, "default", repo_path, "_rules",
+                           create_project=True, identity=PRACTICES_SCOPE)
+        elif (scope["workspace"], scope["project"], scope["families"]) != ("default", PRACTICES_PROJECT, ["_rules"]):
+            raise MemoryError("practices-scope-mismatch")
+        if self.config.get("practicesSigner") != fingerprint:
+            self.config["practicesSigner"] = fingerprint
+            self.save()
+        return {"ok": True, "state": "practices-configured", "fingerprint": fingerprint, "scopeId": PRACTICES_SCOPE}
+
+    def practices_signer(self):
+        if not self.config.get("practicesSigner") or not any(
+            item["id"] == PRACTICES_SCOPE for item in self.config.get("scopes", [])
+        ):
+            raise MemoryError("practices-not-configured")
+        return self.config["practicesSigner"]
+
+    def verify_practices(self, page):
+        payload, separator, signature = page.rstrip().rpartition(PRACTICES_SIGNATURE)
+        revision = PRACTICES_REVISION.match(payload)
+        if not separator or not revision or not signature.endswith("\n-->"):
+            raise MemoryError("practices-signature-required")
+        with self.scratch() as temp:
+            signature_path = temp / "signature.asc"
+            signature_path.write_bytes(signature.removesuffix("\n-->").encode() + b"\n")
+            verification = run(["gpg", "--batch", "--no-auto-key-retrieve", "--status-fd", "1",
+                                "--verify", signature_path, "-"], data=payload.encode(), allowed=(0, 1, 2))
+        valid_signers = [line.split()[-1] for line in verification.stdout.decode().splitlines()
+                         if line.startswith("[GNUPG:] VALIDSIG ")]
+        if verification.returncode or valid_signers != [self.practices_signer()]:
+            raise MemoryError("practices-signature-untrusted")
+        return int(revision[1]), payload[revision.end():], hashlib.sha256(payload.encode()).hexdigest()
+
+    def practices(self):
+        signer = self.practices_signer()
+        try:
+            response = self.native("read-page", "--json", "--workspace", "default",
+                                   "--project", PRACTICES_PROJECT, "--path", PRACTICES_PATH, timeout=10)
+        except MemoryError as error:
+            raise MemoryError("practices-page-unavailable") from error
+        page = json.loads(response.stdout)
+        revision, body, checksum = self.verify_practices(page["body"])
+        accepted_path = self.state / "practices-accepted.json"
+        accepted = read_json(accepted_path, {})
+        record = {"revision": revision, "sha256": checksum}
+        if revision < accepted.get("revision", 0) or (revision == accepted.get("revision") and accepted != record):
+            raise MemoryError("practices-revision-conflict-or-rollback")
+        if record != accepted:
+            write_json(accepted_path, record)
+        return {"ok": True, "state": "practices-verified", "revision": revision, "body": body,
+                "fingerprint": signer, "workspace": "default", "project": PRACTICES_PROJECT, "path": PRACTICES_PATH}
+
+    def publish_practices(self, path, revision, passphrase=None):
+        signer = self.practices_signer()
+        if revision is None or not 1 <= revision <= 999999999:
+            raise MemoryError("practices-positive-revision-required")
+        accepted = read_json(self.state / "practices-accepted.json", {})
+        if revision <= accepted.get("revision", 0):
+            raise MemoryError("practices-revision-must-increase")
+        source = safe_path(Path(path))
+        if not source.is_file() or source.stat().st_size > 32 * 1024:
+            raise MemoryError("practices-markdown-file-up-to-32KiB-required")
+        body = source.read_text(encoding="utf-8").strip()
+        if not body.startswith("# ") or PRACTICES_SIGNATURE in body:
+            raise MemoryError("practices-markdown-heading-required")
+        payload = f"<!-- phasezero-practices revision: {revision} -->\n{body}"
+        if passphrase:
+            # Passphrase on stdin (loopback), payload from a private file: the
+            # secret never reaches argv, logs or a pinentry window.
+            with self.scratch() as temp:
+                payload_path = temp / "practices.md"
+                payload_path.write_bytes(payload.encode())
+                signature = run(["gpg", "--batch", "--pinentry-mode", "loopback", "--passphrase-fd", "0",
+                                 "--local-user", signer, "--armor", "--detach-sign", "--output", "-", payload_path],
+                                data=passphrase.encode() + b"\n").stdout.decode().strip()
+        else:
+            signature = run(["gpg", "--batch", "--local-user", signer, "--armor", "--detach-sign",
+                             "--output", "-"], data=payload.encode()).stdout.decode().strip()
+        page = payload + PRACTICES_SIGNATURE + signature + "\n-->\n"
+        self.verify_practices(page)
+        self.native("write-page", "--workspace", "default", "--project", PRACTICES_PROJECT,
+                    "--path", PRACTICES_PATH, "--tier", "procedural", "--pinned", "--body", "-", data=page.encode())
+        result = self.practices()
+        if (result["revision"], result["body"]) != (revision, body):
+            raise MemoryError("practices-published-page-changed")
+        return {"ok": True, "state": "practices-published-locally", "revision": revision, "path": PRACTICES_PATH}
+
+    # ---- guided practices setup ---------------------------------------------
+
+    def practices_public_key(self):
+        return self.config_home / "phasezero/ai-memory/practices-curator.asc"
+
+    def practices_home(self):
+        home = Path.home()
+        data_home = Path(os.environ.get("LOCALAPPDATA", home)) if os.name == "nt" else Path(
+            os.environ.get("XDG_DATA_HOME", home / ".local/share"))
+        return data_home / "phasezero/ai-memory/practices"
+
+    @staticmethod
+    def gpg_keys(*, secret=False, path=None):
+        """Primary fingerprints with their user ids, from the keyring or a key file."""
+        if path is not None:
+            args = ["gpg", "--batch", "--with-colons", "--import-options", "show-only", "--import", path]
+        else:
+            args = ["gpg", "--batch", "--with-colons", "--list-secret-keys" if secret else "--list-keys"]
+        listing = run(args, allowed=(0, 2)).stdout.decode(errors="replace").splitlines()
+        keys, current, expect_fpr = [], None, False
+        for line in listing:
+            fields = line.split(":")
+            if fields[0] in {"pub", "sec"}:
+                current = {"fingerprint": "", "uids": [], "usable": fields[1] not in {"r", "e", "d", "i"}}
+                keys.append(current)
+                expect_fpr = True
+            elif fields[0] == "fpr" and current is not None and expect_fpr:
+                current["fingerprint"] = fields[9].upper()
+                expect_fpr = False
+            elif fields[0] == "uid" and current is not None:
+                current["uids"].append(fields[9])
+            elif fields[0] in {"sub", "ssb"}:
+                expect_fpr = False
+        return [key for key in keys if key["fingerprint"]]
+
+    def curator_secret(self, fingerprint):
+        return any(key["fingerprint"] == fingerprint for key in self.gpg_keys(secret=True))
+
+    def create_curator_key(self, passphrase=None):
+        uid = f"{PRACTICES_CURATOR_UID} ({socket.gethostname()})"
+        if passphrase:
+            if len(passphrase) < 12:
+                raise MemoryError("practices-passphrase-needs-12-characters")
+            # Typed once in the panel and handed over on stdin (loopback): no
+            # unexplained system window and no 60-second pinentry timeout.
+            run(["gpg", "--batch", "--pinentry-mode", "loopback", "--passphrase-fd", "0",
+                 "--quick-generate-key", uid, "ed25519", "sign", "0"],
+                data=passphrase.encode() + b"\n", timeout=300)
+        else:
+            if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) and os.name != "nt":
+                raise MemoryError("practices-key-creation-needs-desktop-session")
+            # CLI fallback: gpg-agent asks through the system pinentry window.
+            run(["gpg", "--batch", "--quick-generate-key", uid, "ed25519", "sign", "0"], timeout=900)
+        created = [key for key in self.gpg_keys(secret=True) if uid in key["uids"]]
+        if len(created) != 1:
+            raise MemoryError("practices-curator-key-not-created")
+        return created[0]["fingerprint"]
+
+    CURATOR_REPO_PATH = "practices/curator.asc"
+
+    def github_curator_key(self, temp):
+        """Curator public key the curator host left in the private memory repo."""
+        config = self.config.get("github")
+        if not config:
+            return None
+        try:
+            remote = self.gh("repos/" + config["repository"] + "/contents/" + self.CURATOR_REPO_PATH)
+        except MemoryError:
+            return None
+        target = temp / "curator.asc"
+        target.write_bytes(base64.b64decode(remote["content"]))
+        return target
+
+    def github_share_curator_key(self, exported):
+        config = self.config.get("github")
+        if not config:
+            return False
+        endpoint = "repos/" + config["repository"] + "/contents/" + self.CURATOR_REPO_PATH
+        try:
+            current = self.gh(endpoint)
+        except MemoryError:
+            current = None
+        if current and base64.b64decode(current["content"]) == exported:
+            return True
+        value = {"message": "Share practices curator public key", "branch": config["branch"],
+                 "content": base64.b64encode(exported).decode()}
+        if current:
+            value["sha"] = current["sha"]
+        self.gh(endpoint, method="PUT", value=value)
+        return True
+
+    def practices_setup(self, key_file=None, source=None, passphrase=None, *, reader=False):
+        """Idempotent: trust (or create) the curator key, enroll the practices
+        scope, publish the first catalog when this host is the curator, verify."""
+        if not shutil.which("gpg"):
+            raise MemoryError("practices-gnupg-required")
+        if not self.status()["serverReachable"]:
+            raise MemoryError("memory-service-not-ready-run-repair")
+        self.initialize()
+        signer, created, imported = self.config.get("practicesSigner"), False, False
+        if key_file:
+            offered = self.gpg_keys(path=safe_path(Path(key_file)))
+            if len(offered) != 1 or not offered[0]["usable"]:
+                raise MemoryError("practices-key-file-needs-one-usable-public-key")
+            if signer and offered[0]["fingerprint"] != signer:
+                raise MemoryError("practices-signer-change-requires-explicit-migration")
+            run(["gpg", "--batch", "--import", safe_path(Path(key_file))])
+            signer, imported = offered[0]["fingerprint"], True
+        if not signer and not key_file:
+            with self.scratch() as temp:
+                shared = self.github_curator_key(temp)
+                if shared is not None and not any(
+                        PRACTICES_CURATOR_UID in uid for key in self.gpg_keys(secret=True) for uid in key["uids"]):
+                    return self.practices_setup(key_file=shared, source=source)
+        if not signer and reader:
+            raise MemoryError("practices-curator-key-not-found")
+        if not signer:
+            own = [key["fingerprint"] for key in self.gpg_keys(secret=True)
+                   if key["usable"] and any(PRACTICES_CURATOR_UID in uid for uid in key["uids"])]
+            if len(own) > 1:
+                raise MemoryError("practices-multiple-curator-keys-use-practices-configure")
+            if own:
+                signer = own[0]
+            else:
+                signer, created = self.create_curator_key(passphrase), True
+        home = self.practices_home()
+        home.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.configure_practices(signer, home)
+        curator = self.curator_secret(signer)
+        shared = False
+        if curator:
+            exported = run(["gpg", "--batch", "--armor", "--export", signer]).stdout
+            target = self.practices_public_key()
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if not target.is_file() or target.read_bytes() != exported:
+                atomic(target, exported)
+            try:
+                shared = self.github_share_curator_key(exported)
+            except MemoryError:
+                shared = False
+        try:
+            verified = self.practices()
+        except MemoryError as error:
+            if str(error) != "practices-page-unavailable":
+                raise
+            if not curator:
+                return {"ok": True, "state": "practices-awaiting-catalog", "fingerprint": signer,
+                        "role": "reader", "imported": imported,
+                        "message": "Chave do curador confiada. Sincronize para receber o catálogo assinado."}
+            self.publish_practices(source or PRACTICES_SOURCE, 1, passphrase)
+            verified = self.practices()
+        return {"ok": True, "state": "practices-verified", "fingerprint": signer,
+                "role": "curator" if curator else "reader", "created": created, "imported": imported,
+                "revision": verified["revision"],
+                "publicKey": str(self.practices_public_key()) if curator else None,
+                "sharedOnGithub": bool(curator and shared)}
+
+    # ---- readiness checklist ------------------------------------------------
+
+    @staticmethod
+    def _gh_authenticated():
+        executable = shutil.which("gh")
+        if not executable:
+            return None
+        try:
+            # Offline check; the token goes to a discarded pipe, never to logs.
+            result = subprocess.run([executable, "auth", "token", "--hostname", "github.com"],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return result.returncode == 0
+
+    def github_login_name(self):
+        cache = self.state / "github-login.json"
+        cached = read_json(cache, {})
+        if cached.get("login") and time.time() - cached.get("at", 0) < 86400:
+            return cached["login"]
+        try:
+            login = run(["gh", "api", "user", "--jq", ".login"], timeout=15).stdout.decode().strip()
+        except MemoryError:
+            return cached.get("login")
+        if re.fullmatch(r"[A-Za-z0-9-]{1,39}", login or ""):
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            write_json(cache, {"login": login, "at": time.time()})
+            return login
+        return None
+
+    def readiness(self, status=None):
+        status = status or self.status()
+        steps = []
+
+        def step(key, title, state, detail, action=None, *, optional=False, **extra):
+            steps.append({"id": key, "title": title, "state": state, "detail": detail,
+                          "action": action, "optional": optional, **extra})
+
+        installed = status.get("installed")
+        if status.get("recoveryRequired"):
+            step("runtime", "Programa da memória", "blocked",
+                 "Restauração pendente. Revise o backup anterior antes de reparar.", None)
+        elif not installed:
+            step("runtime", "Programa da memória", "pending",
+                 "Instalar baixa a versão verificada, liga o serviço local e conecta os agentes.", "install")
+        else:
+            step("runtime", "Programa da memória", "done", status.get("version") or "instalado")
+        if installed:
+            if status.get("state") == "ready":
+                step("service", "Serviço local", "done", "Ativo em 127.0.0.1; só este usuário acessa.")
+            else:
+                step("service", "Serviço local", "pending", "Serviço parado ou sem resposta. Reparar religa sem perder memória.", "repair")
+        integrations = read_json(self.state_home / "phasezero/ai/memory-integrations.json", {})
+        clients = [c for c in integrations.get("clients", []) if not c.get("usageBlocked")]
+        names = {"claude-code": "Claude Code", "codex": "Codex", "opencode": "OpenCode", "cursor": "Cursor",
+                 "gemini-cli": "Gemini CLI", "qwen-code": "Qwen Code", "grok": "Grok", "kimi-code": "Kimi Code",
+                 "zcode": "ZCode"}
+        ready = [names.get(c["client"], c["client"]) for c in clients if c.get("ready")]
+        broken = [names.get(c["client"], c["client"]) for c in clients if not c.get("ready")]
+        if installed:
+            if broken:
+                step("clients", "Agentes conectados", "pending",
+                     "Falta conectar: " + ", ".join(broken) + ". Reparar refaz MCP e captura.", "repair", clients=ready)
+            elif ready:
+                step("clients", "Agentes conectados", "done", ", ".join(ready), clients=ready)
+            else:
+                step("clients", "Agentes conectados", "attention",
+                     "Nenhum agente detectado. Instale Claude Code, Codex ou OpenCode e use Reparar.", "repair", clients=[])
+        if status.get("companionInstalled"):
+            step("companion", "Sincronizador entre hosts", "done", "ai-memory-wikisync pronto.", optional=True)
+        elif installed:
+            cargo = shutil.which("cargo") or (Path.home() / ".cargo/bin/cargo").is_file()
+            step("companion", "Sincronizador entre hosts", "pending" if cargo else "needs-user",
+                 "Reparar compila o sincronizador oficial (alguns minutos)." if cargo else
+                 "Requer Rust (cargo). Instale Rust em Linux · Desenvolvimento e use Reparar.",
+                 "repair" if cargo else None, optional=True)
+        if installed:
+            gpg = shutil.which("gpg")
+            if not gpg:
+                step("practices", "Práticas aprovadas", "needs-user",
+                     "Requer GnuPG para verificar assinaturas. Instale o pacote gnupg.", None)
+            elif not self.config.get("practicesSigner"):
+                shared = False
+                if self.config.get("github") and self._gh_authenticated():
+                    with self.scratch() as temp:
+                        shared = self.github_curator_key(temp) is not None
+                if shared:
+                    step("practices", "Práticas aprovadas", "needs-user",
+                         "Outro computador seu já aprovou práticas no repositório privado. "
+                         "Usar as mesmas não pede senha.", "practices-trust")
+                else:
+                    step("practices", "Práticas aprovadas", "needs-user",
+                         "Crie sua assinatura: você inventa uma senha nova no painel e as regras "
+                         "de trabalho dos agentes passam a valer em todos os seus computadores.", "practices-setup")
+            elif status.get("state") == "ready":
+                try:
+                    verified = self.practices()
+                    step("practices", "Práticas aprovadas", "done", f"Revisão {verified['revision']} verificada.")
+                except MemoryError as error:
+                    reason = str(error)
+                    if reason == "practices-page-unavailable":
+                        curator = self.curator_secret(self.config["practicesSigner"])
+                        step("practices", "Práticas aprovadas", "pending",
+                             "Publicar a primeira revisão assinada." if curator else
+                             "Sincronize para receber o catálogo do curador.",
+                             "practices-setup" if curator else "sync")
+                    else:
+                        step("practices", "Práticas aprovadas", "attention", self.advice(reason), None, reason=reason)
+            else:
+                step("practices", "Práticas aprovadas", "pending", "Repare o serviço para verificar o catálogo.", "repair")
+        destination = bool(status.get("github") or status.get("devices"))
+        if status.get("github"):
+            step("destination", "Destino privado", "done", "GitHub: " + status["github"].get("repository", ""), optional=True)
+        elif status.get("devices"):
+            step("destination", "Destino privado", "done", f"{len(status['devices'])} dispositivo(s) cadastrado(s).", optional=True)
+        elif installed:
+            authenticated = self._gh_authenticated()
+            if authenticated is None:
+                step("destination", "Destino privado", "needs-user",
+                     "Para usar GitHub, instale o GitHub CLI (gh); ou cadastre um dispositivo.", "device-add", optional=True)
+            elif not authenticated:
+                step("destination", "Destino privado", "needs-user",
+                     "Entrar no GitHub abre o login oficial num terminal; depois crie o repositório privado.",
+                     "github-login", optional=True)
+            else:
+                login = self.github_login_name()
+                step("destination", "Destino privado", "needs-user",
+                     "GitHub conectado. Criar destino faz um repositório privado só para a memória"
+                     + (f" (sugestão: {login}/phasezero-memoria)." if login else "."),
+                     "github-create", optional=True,
+                     suggestion=f"{login}/phasezero-memoria" if login else None)
+        if installed and status.get("keyConfigured"):
+            if status.get("recoveryExported"):
+                step("recovery", "Chave de recuperação", "done", "Exportada.", optional=True)
+            else:
+                step("recovery", "Chave de recuperação", "needs-user",
+                     "Guarde a chave fora deste equipamento; a senha é escolhida por você.", "key-export", optional=True)
+        if destination:
+            step("automatic", "Sincronização automática", "done" if status.get("automatic") else "pending",
+                 "Ligada." if status.get("automatic") else "Ligar mantém conhecimento e backups em dia.",
+                 None if status.get("automatic") else "automatic-on", optional=True)
+        required = [s for s in steps if not s["optional"]]
+        nxt = next((s for s in steps if s["state"] != "done" and s["action"]), None)
+        state = ("blocked" if any(s["state"] == "blocked" for s in steps) else
+                 "ready" if all(s["state"] == "done" for s in required) else
+                 "needs-user" if any(s["state"] in {"needs-user", "attention"} for s in required) else "pending")
+        return {"state": state, "steps": steps, "next": nxt["id"] if nxt else None,
+                "nextAction": nxt["action"] if nxt else None}
+
     def companion_run(self, scope, directory, *, check=False, export=False, prefer=None):
         env = self.client_environment()
         args = [self.companion, "export" if export else "sync", "--dest", directory,
@@ -520,6 +941,10 @@ class Manager:
         directory = self.state / "exports" / scope["id"]
         self.companion_run(scope, directory, export=True)
         files = sorted(p for p in directory.rglob("*.md") if ".ai-memory-wikisync" not in p.parts)
+        if scope["id"] == PRACTICES_SCOPE:
+            files = [p for p in files if p.relative_to(directory).as_posix() == PRACTICES_PATH]
+            for page in files:
+                self.verify_exported_practices(page)
         hashes = {p.relative_to(directory).as_posix(): digest(p) for p in files}
         provenance_path = self.state / "provenance" / (scope["id"] + ".json")
         provenance = read_json(provenance_path, {})
@@ -535,6 +960,12 @@ class Manager:
         blob, manifest = self.snapshot("knowledge", temp, scope=snapshot_scope, files=files)
         return blob, manifest, fingerprint
 
+    def verify_exported_practices(self, path):
+        content = path.read_text(encoding="utf-8")
+        if content.startswith("---\n"):
+            _, _, content = content[4:].partition("\n---\n")
+        return self.verify_practices(content.lstrip("\n"))
+
     def import_knowledge(self, blob, scope, peer, temp, *, prefer=None):
         root, manifest = self.verify(blob, temp)
         if manifest.get("kind") != "knowledge" or manifest.get("scopeId") != scope["id"]:
@@ -542,6 +973,18 @@ class Manager:
         peer_id = manifest.get("sourceHost", {}).get("id")
         if not isinstance(peer_id, str) or not SAFE_ID.fullmatch(peer_id) or peer_id != peer:
             raise MemoryError("invalid-peer-identity")
+        if scope["id"] == PRACTICES_SCOPE:
+            paths = [item["path"] for item in manifest["items"]]
+            if not paths:
+                return
+            if paths != ["payload/" + PRACTICES_PATH]:
+                raise MemoryError("practices-bundle-unexpected-page")
+            revision, _, checksum = self.verify_exported_practices(root / paths[0])
+            accepted = read_json(self.state / "practices-accepted.json", {})
+            if revision < accepted.get("revision", 0):
+                return  # A peer may still be using its last synchronized copy.
+            if revision == accepted.get("revision") and checksum != accepted["sha256"]:
+                raise MemoryError("practices-revision-conflict-or-rollback")
         directory = self.state / "imports" / scope["id"] / peer_id
         # Per-peer companion baselines stay local and never travel in bundles.
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -572,6 +1015,16 @@ class Manager:
         for key, value in manifest.get("provenance", {}).items():
             provenance.setdefault(key, value)
         write_json(provenance_path, provenance)
+        if scope["id"] == PRACTICES_SCOPE:
+            self.practices()
+
+    def import_peer(self, blob, scope, peer, temp, practice_errors, *, prefer=None):
+        try:
+            self.import_knowledge(blob, scope, peer, temp, prefer=prefer)
+        except Exception as error:
+            if scope["id"] != PRACTICES_SCOPE:
+                raise
+            practice_errors.append(self.error_code(error))
 
     def resolve(self, conflict_id, prefer, *, plan=False):
         if not conflict_id or not re.fullmatch(r"[0-9a-f]{64}", conflict_id):
@@ -673,6 +1126,12 @@ class Manager:
                 "content": base64.b64encode(json.dumps(metadata).encode()).decode()})
         self.config["github"] = config
         self.save()
+        signer = self.config.get("practicesSigner")
+        if signer and shutil.which("gpg") and self.curator_secret(signer):
+            try:  # other hosts joining this repo pick the curator key up from here
+                self.github_share_curator_key(run(["gpg", "--batch", "--armor", "--export", signer]).stdout)
+            except MemoryError:
+                pass
         return {"ok": True, "state": "github-configured", "repository": repository}
 
     def github_pull(self, scopes, temp, *, prefer=None):
@@ -683,6 +1142,7 @@ class Manager:
         if tree.get("truncated"):
             raise MemoryError("github-tree-budget-exceeded")
         by_id = {s["id"]: s for s in scopes}
+        practice_errors = []
         for item in tree["tree"]:
             match = re.fullmatch(r"knowledge/([a-zA-Z0-9-]+)/([0-9a-f]{64})\.gpg", item["path"])
             if not match or match[1] == self.config["hostId"] or match[2] not in by_id:
@@ -692,7 +1152,9 @@ class Manager:
             blob = self.gh(base + "/git/blobs/" + item["sha"])
             downloaded = temp / (match[1] + "-" + match[2] + ".gpg")
             atomic(downloaded, base64.b64decode(blob["content"], validate=False))
-            self.import_knowledge(downloaded, by_id[match[2]], match[1], temp / uuid.uuid4().hex, prefer=prefer)
+            self.import_peer(downloaded, by_id[match[2]], match[1], temp / uuid.uuid4().hex,
+                             practice_errors, prefer=prefer)
+        return practice_errors
 
     def github_push(self, blob, scope, fingerprint):
         config = self.config["github"]
@@ -842,6 +1304,7 @@ class Manager:
     def device_pull(self, device, scopes, temp, *, prefer=None):
         root = self.device_root(device)
         by_id = {s["id"]: s for s in scopes}
+        practice_errors = []
         for pointer in sorted((root / "knowledge").glob("*/*/latest.json")):
             peer, scope_id = pointer.parent.parent.name, pointer.parent.name
             if peer == self.config["hostId"] or scope_id not in by_id:
@@ -853,7 +1316,9 @@ class Manager:
             blob = safe_path(pointer.parent / (checksum + ".gpg"))
             if blob.stat().st_size > MAX_KNOWLEDGE or digest(blob) != checksum:
                 raise MemoryError("device-knowledge-integrity-failed")
-            self.import_knowledge(blob, by_id[scope_id], peer, temp / uuid.uuid4().hex, prefer=prefer)
+            self.import_peer(blob, by_id[scope_id], peer, temp / uuid.uuid4().hex,
+                             practice_errors, prefer=prefer)
+        return practice_errors
 
     def sync(self, *, automatic=False, force_backup=False):
         if not self.config.get("keyRef"):
@@ -900,26 +1365,35 @@ class Manager:
             # Pull before exporting, but no destructive mirroring on either side.
             healthy = []
             knowledge_errors = {}
+            practice_errors = {}
             for target_id, device in available:
                 try:
                     if device:
-                        self.device_pull(device, scopes, temp)
+                        errors = self.device_pull(device, scopes, temp)
                     else:
-                        self.github_pull(scopes, temp)
+                        errors = self.github_pull(scopes, temp)
+                    if errors:
+                        practice_errors[target_id] = errors
                     healthy.append((target_id, device))
                 except Exception as error:
                     knowledge_errors[target_id] = self.error_code(error)
             exports = []
             if healthy:
-                try:
-                    for scope in scopes:
+                for scope in scopes:
+                    try:
                         scope_temp = temp / scope["id"]
                         scope_temp.mkdir()
                         exports.append((scope, *self.export_knowledge(scope, scope_temp)))
-                except Exception as error:
-                    for target_id, _device in healthy:
-                        knowledge_errors[target_id] = self.error_code(error)
-                    exports = []
+                    except Exception as error:
+                        reason = self.error_code(error)
+                        if scope["id"] == PRACTICES_SCOPE:
+                            for target_id, _device in healthy:
+                                practice_errors.setdefault(target_id, []).append(reason)
+                            continue
+                        for target_id, _device in healthy:
+                            knowledge_errors[target_id] = reason
+                        exports = []
+                        break
             backup_blob = None
             for target_id, device in available:
                 old = previous_targets.get(target_id, {})
@@ -956,6 +1430,10 @@ class Manager:
                         retryAfter=(datetime.now(timezone.utc) + timedelta(seconds=seconds + secrets.randbelow(30))).isoformat(timespec="seconds"))
                 elif target_result["ok"]:
                     target_result.update(failures=0, retryAfter=None)
+                if target_id in practice_errors:
+                    if target_result["ok"]:
+                        target_result["state"] = "practices-needs-attention"
+                    target_result.update(ok=False, practicesErrors=sorted(set(practice_errors[target_id])))
                 result["targets"].append(target_result)
         result["ok"] = result["ok"] and all(r["ok"] for r in result["targets"])
         result.setdefault("state", "current" if result["ok"] else "needs-attention")
@@ -977,6 +1455,39 @@ class Manager:
             "select-existing-project-and-workspace-from-memory-status": "Selecione projeto existente ou escolha criar projeto neste host.",
             "install-PhaseZero-runtime-before-enabling-automation": "Instale runtime PhaseZero antes de ligar automação.",
             "operation-busy": "Outra operação está em andamento. Aguarde e atualize estado.",
+            "practices-not-configured": "Cadastre a chave pública do curador com practices-configure.",
+            "practices-page-unavailable": "Confirme que o ai-memory local está ativo e sincronize um catálogo aprovado.",
+            "practices-trusted-primary-key-not-found": "Importe a chave pública do curador e confira a impressão digital completa.",
+            "practices-signature-required": "A página não contém um catálogo assinado. Use as regras do repositório.",
+            "practices-signature-untrusted": "A assinatura não corresponde à chave confiável ou o catálogo foi alterado.",
+            "practices-revision-conflict-or-rollback": "A revisão recebida diverge da versão já aceita. Confira com o curador.",
+            "practices-gnupg-required": "Instale o GnuPG (pacote gnupg) para criar ou verificar a assinatura das práticas.",
+            "memory-service-not-ready-run-repair": "O serviço da memória não respondeu. Use Reparar e tente de novo.",
+            "practices-curator-key-not-found": "Não achei a chave do curador. Conecte o mesmo repositório GitHub do outro computador ou selecione o arquivo practices-curator.asc copiado dele.",
+            "practices-passphrase-needs-12-characters": "A senha da assinatura precisa ter pelo menos 12 caracteres.",
+            "practices-key-creation-needs-desktop-session": "Abra o painel na sessão gráfica: a senha da chave é digitada numa janela do sistema.",
+            "practices-curator-key-not-created": "A chave não foi criada (janela de senha fechada ou cancelada). Tente de novo.",
+            "practices-key-file-needs-one-usable-public-key": "O arquivo precisa conter uma única chave pública válida do curador.",
+            "practices-signer-change-requires-explicit-migration": "Este host já confia em outro curador. Trocar exige migração revisada.",
+            "practices-multiple-curator-keys-use-practices-configure": "Há mais de uma chave de curador. Escolha a impressão digital com practices-configure.",
+            "practices-full-gpg-fingerprint-required": "Informe a impressão digital completa (40 ou 64 caracteres).",
+            "command-failed:gpg:2": "A janela de senha foi cancelada ou fechou sem resposta (ela espera cerca de 1 minuto). Clique de novo e digite a senha quando ela abrir.",
+            "command-unavailable-or-timeout:gpg": "A janela de senha expirou. Tente de novo e digite a senha quando ela abrir.",
+            "curation-select-memorial": "Selecione o memorial.md que deseja revisar.",
+            "curation-memorial-file-required": "Selecione um memorial.md em UTF-8, com título Markdown e até 32 KiB.",
+            "curation-no-eligible-subscription": "Nenhuma conta com cota confirmada para um modelo de alta capacidade. Confira o login e as cotas e tente novamente.",
+            "curation-account-changed": "A conta mudou durante a seleção. Confirme o login e inicie nova curadoria.",
+            "curation-source-changed": "O memorial mudou. Inicie nova curadoria para revisar a versão atual.",
+            "source-changed-before-replace": "O arquivo mudou antes de salvar. Gere uma proposta para a versão atual.",
+            "curation-review-source-first": "Revise a prévia atual e confirme a operação.",
+            "curation-report-required": "Gere uma proposta de curadoria para revisar.",
+            "curation-no-changes": "A proposta não contém mudanças para aplicar.",
+            "curation-invalid-result": "O CLI retornou uma proposta inválida. Confira o memorial antes de gerar outra.",
+            "curation-unsubstantiated-result": "A proposta contém achado sem evidência verificável no memorial.",
+            "curation-overlapping-edits": "A proposta contém edições que se sobrepõem. Gere uma nova proposta.",
+            "curation-editorial-replacement": "O modelo explicou a edição sem fornecer o texto final. Gere outra proposta.",
+            "curation-cli-timeout-or-unavailable": "O CLI selecionado ficou indisponível ou excedeu o tempo. Confira a sessão e a rede.",
+            "curation-cli-failed": "O CLI selecionado interrompeu a revisão. Confira a sessão e a cota antes de tentar novamente.",
             "operation-failed-check-dependencies-or-system-vault": "Confira dependências e desbloqueio do cofre do sistema.",
         }
         if reason.startswith("command-failed:gh:"):
@@ -1092,7 +1603,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("status", "plan", "install", "repair", "initialize", "sync", "backup",
                         "scope-add", "scope-remove", "device-add", "device-remove", "github", "automatic", "watch",
-                        "verify", "restore-plan", "restore", "key-export", "key-import", "install-sync", "resolve", "conflict-plan", "settings", "github-remove", "github-login", "github-open-backups"))
+                        "verify", "restore-plan", "restore", "key-export", "key-import", "install-sync", "resolve", "conflict-plan", "settings", "github-remove", "github-login", "github-open-backups",
+                        "practices", "practices-configure", "practices-publish", "practices-setup", "readiness",
+                        "curate-plan", "curate", "curate-review", "curate-apply"))
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--automatic", action="store_true")
     parser.add_argument("--enabled", choices=("yes", "no"), default="yes")
@@ -1100,9 +1613,13 @@ def main(argv=None):
     parser.add_argument("--workspace", default="default")
     parser.add_argument("--repo-path")
     parser.add_argument("--identity")
+    parser.add_argument("--fingerprint")
+    parser.add_argument("--revision", type=int)
     parser.add_argument("--families", default=",".join(FAMILIES))
     parser.add_argument("--id")
     parser.add_argument("--path")
+    parser.add_argument("--source")
+    parser.add_argument("--reader", action="store_true")
     parser.add_argument("--repository")
     parser.add_argument("--create", action="store_true")
     parser.add_argument("--create-project", action="store_true")
@@ -1118,6 +1635,12 @@ def main(argv=None):
         manager = Manager()
         if args.action == "status":
             result = manager.status()
+            try:
+                result["readiness"] = manager.readiness(result)
+            except Exception:  # the checklist is advisory; status must still render
+                result["readiness"] = None
+        elif args.action == "readiness":
+            result = {"schemaVersion": 1, "ok": True, **manager.readiness()}
         elif args.action == "plan":
             result = {"ok": True, "state": "planned", "version": json.loads((ROOT / "packaging/ai-memory/pins.json").read_text())["version"],
                       "changes": ["preserve existing memory", "verified native install", "official knowledge companion", "repair service and wiring"],
@@ -1126,18 +1649,41 @@ def main(argv=None):
             manager.watch()
             return 0
         else:
-            with locked(manager.state / "operation.lock"):
-                action = args.action
+            action = args.action
+            lock_path = "curation/operation.lock" if action in CURATION_ACTIONS else "operation.lock"
+            with locked(manager.state / lock_path):
                 if action in {"install", "repair", "install-sync"}:
                     script = ROOT / ("windows/ai/memory.ps1" if os.name == "nt" else "linux/ai/setup-memory.sh")
+                    pending = []
                     if os.name == "nt":
                         run(["powershell.exe", "-NoProfile", "-File", script, "-Action", action], timeout=1800, env=manager.client_environment())
+                    elif action == "install-sync":
+                        run(["bash", script, "install-sync"], timeout=1800, env=manager.client_environment())
                     else:
-                        run(["bash", script, "install-sync" if action == "install-sync" else "setup"], timeout=1800, env=manager.client_environment())
-                        if action in {"install", "repair"} and not Path(manager.companion).is_file():
-                            run(["bash", script, "install-sync"], timeout=1800)
+                        # Partial client wiring exits 1; judge the result by the
+                        # measured state below instead of aborting a working install.
+                        setup = run(["bash", script, "setup"], timeout=1800, env=manager.client_environment(), allowed=(0, 1))
+                        if setup.returncode:
+                            pending.append("clients")
+                        if not Path(manager.companion).is_file():
+                            if shutil.which("cargo") or (Path.home() / ".cargo/bin/cargo").is_file():
+                                try:
+                                    run(["bash", script, "install-sync"], timeout=1800)
+                                except MemoryError:
+                                    pending.append("companion")
+                            else:
+                                pending.append("companion")
                     manager.initialize()
+                    public_key = manager.practices_public_key()
+                    if (not manager.config.get("practicesSigner") and public_key.is_file()
+                            and shutil.which("gpg")):
+                        try:  # a curator key placed here earlier joins this host as reader
+                            manager.practices_setup(key_file=public_key)
+                        except MemoryError:
+                            pending.append("practices")
                     result = manager.status()
+                    result["readiness"] = manager.readiness(result)
+                    result["pending"] = pending
                     result["ok"] = result["state"] == "ready"
                 elif action == "initialize":
                     manager.initialize()
@@ -1152,6 +1698,28 @@ def main(argv=None):
                     if not args.project or not args.repo_path:
                         raise MemoryError("project-and-repository-path-required")
                     result = manager.add_scope(args.project, args.workspace, args.repo_path, args.families, create_project=args.create_project, identity=args.identity)
+                elif action == "practices-configure":
+                    result = manager.configure_practices(args.fingerprint, args.repo_path or Path.cwd())
+                elif action == "practices-publish":
+                    if not args.path:
+                        raise MemoryError("practices-markdown-path-required")
+                    result = manager.publish_practices(args.path, args.revision)
+                elif action == "practices":
+                    result = manager.practices()
+                elif action == "practices-setup":
+                    passphrase = None
+                    if args.passphrase_stdin:
+                        passphrase = sys.stdin.buffer.readline().decode("utf-8").rstrip("\r\n") or None
+                    result = manager.practices_setup(args.path or None, args.source, passphrase, reader=args.reader)
+                elif action in CURATION_ACTIONS:
+                    from linux.ai import memory_curation
+                    if action == "curate-plan":
+                        result = memory_curation.plan(args.path)
+                    elif action == "curate":
+                        result = memory_curation.run_curation(manager, args.path, args.expected_sha256, args.confirm)
+                    else:
+                        result = memory_curation.review(manager, args.id, apply=action == "curate-apply",
+                                                        confirm=args.confirm, checksum=args.expected_sha256)
                 elif action == "device-add":
                     if not args.path:
                         raise MemoryError("mounted-device-path-required")
@@ -1289,4 +1857,5 @@ def restore_native(manager, root, manifest):
 
 
 if __name__ == "__main__":
+    sys.modules["linux.ai.memory_manager"] = sys.modules[__name__]
     raise SystemExit(main())

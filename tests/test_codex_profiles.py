@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from io import StringIO
 import os
 from pathlib import Path
 import subprocess
@@ -12,12 +13,14 @@ from unittest.mock import patch
 
 import pytest
 
-from linux.ai.codex_profiles import CodexProfiles, ProfileError
+from linux.ai.codex_profiles import DOT_SHORTCUT_NAME, CodexProfiles, ProfileError, main
 from linux.ai.chatgpt_web_bridge import BridgeError, DEFAULT_PORT, UNIT_NAME, Runner
 
 
 @pytest.fixture
 def manager(tmp_path, monkeypatch):
+    for key in ("XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"):
+        monkeypatch.delenv("PZ_CODEX_ACCOUNTS_" + key, raising=False)
     home = tmp_path / "home"
     home.mkdir()
     for key, value in {"HOME": str(home), "XDG_DATA_HOME": str(home / "data"),
@@ -25,6 +28,49 @@ def manager(tmp_path, monkeypatch):
                        "XDG_CACHE_HOME": str(home / "cache"), "XDG_RUNTIME_DIR": str(tmp_path / "runtime")}.items():
         monkeypatch.setenv(key, value)
     return CodexProfiles()
+
+
+@pytest.mark.parametrize("url", (
+    "https://chatgpt.com/c/11111111-2222-3333-4444-555555555555",
+    "https://chatgpt.com/dots/11111111-2222-3333-4444-555555555555~0123456789abcdef0123456789abcdef",
+))
+def test_dot_shortcut_uses_localized_desktop_and_keeps_url_out_of_cli_output(manager, monkeypatch, capsys, url):
+    desktop = manager.home / "Área de trabalho"
+    desktop.mkdir()
+    manager.config.mkdir()
+    (manager.config / "user-dirs.dirs").write_text('XDG_DESKTOP_DIR="$HOME/Área de trabalho"\n')
+    monkeypatch.setattr(sys, "stdin", StringIO(url + "\n"))
+    assert main(["--redacted", "dot-shortcut"]) == 0
+    assert url not in capsys.readouterr().out
+    shortcut = desktop / f"{DOT_SHORTCUT_NAME}.desktop"
+    assert shortcut.read_text().splitlines() == [
+        "[Desktop Entry]", "Type=Link", f"Name={DOT_SHORTCUT_NAME}",
+        "Icon=network-server", f"URL={url}", "X-PhaseZero-Managed=codex-dot",
+    ]
+    assert shortcut.stat().st_mode & 0o777 == 0o600
+    assert CodexProfiles().dot_conversation() == url
+    assert not manager.root.exists()
+
+
+def test_dot_shortcut_rejects_control_links_and_preserves_an_existing_item(manager):
+    manager.desktop_dir().mkdir()
+    url = "https://chatgpt.com/dots/11111111-2222-3333-4444-555555555555~0123456789abcdef0123456789abcdef"
+    for invalid in (url + "?control=placeholder", url + "#fragment", url.replace("/dots/", "/share/"),
+                    url + "/browser", "https://chatgpt.com/dots/home",
+                    url.replace("chatgpt.com", "example.com"), url + "\nURL=https://example.com"):
+        with pytest.raises(ProfileError, match="conversa privada"):
+            manager.save_dot_shortcut(invalid)
+    shortcut = manager.dot_shortcut_path()
+    assert not shortcut.exists()
+    shortcut.write_text("atalho do usuário")
+    with pytest.raises(ProfileError, match="Já existe"):
+        manager.save_dot_shortcut(url)
+    assert shortcut.read_text() == "atalho do usuário"
+    shortcut.unlink()
+    shortcut.symlink_to(manager.home / "outro")
+    with pytest.raises(ProfileError, match="Já existe"):
+        manager.save_dot_shortcut(url)
+    assert shortcut.is_symlink() and not shortcut.exists()
 
 
 def test_status_is_read_only_and_preserves_existing_accounts(manager):
@@ -192,9 +238,6 @@ def test_shortcuts_quote_paths_and_preserve_identity_through_archive_restore(man
 
 def test_absent_web_archive_never_downloads_or_uses_default_session(manager):
     row = manager.add("B")
-    with patch("urllib.request.urlopen", side_effect=AssertionError("unexpected download")):
-        with pytest.raises(ProfileError, match="Download manual"):
-            manager.prepare_web_package(row["id"])
     assert not manager.bridge(row).paths.launcher_data.exists()
     bridge = manager.bridge(row)
     bridge.opt_in({"experimental", "unofficial", "unsigned", "same-user-boundary", "no-quota-promise"})
@@ -220,6 +263,49 @@ def test_native_and_browser_launches_target_only_selected_account(manager):
     assert "--new-instance" in spawned[0][0]
     assert a["id"] in " ".join(spawned[2][0])
     assert b["id"] not in " ".join(spawned[2][0])
+
+
+@pytest.mark.parametrize("community", (None, "/bin/codex-desktop"))
+def test_native_desktop_reuses_validated_chatgpt_with_isolated_storage(manager, monkeypatch, community):
+    from linux.ai import chatgpt_web_bridge
+
+    manager.env["CODEX_ELECTRON_USER_DATA_PATH"] = str(manager.home / "primary-electron")
+    row = manager.add("Secondary account")
+    official = "/usr/bin/chatgpt"
+    monkeypatch.setattr(chatgpt_web_bridge, "find_official_desktop", lambda *_: official)
+    monkeypatch.setattr(manager, "desktop_profiles_supported", lambda: False)
+    monkeypatch.setattr(manager, "web_snapshot", lambda row: {"configured": False})
+    with patch("shutil.which", return_value=community), \
+         patch.object(manager, "check_desktop_socket_path") as check_socket_path, \
+         patch("socket.socket", side_effect=AssertionError("community port must not be probed")), \
+         patch("subprocess.Popen") as spawn:
+        spawn.return_value.pid = 321
+        result = manager.launch(row["id"], "desktop")
+        assert manager.status()["desktopInstalled"] is True
+    check_socket_path.assert_called_once_with(manager.native_home(row))
+    electron = manager.profile_base(row) / "desktop/native/electron"
+    assert result["started"] and result["pid"] == 321
+    assert spawn.call_args.args[0] == [official, f"--user-data-dir={electron}",
+                                       f"--class=phasezero-codex-{row['id']}"]
+    env = spawn.call_args.kwargs["env"]
+    assert env["CODEX_HOME"] == str(manager.native_home(row))
+    assert env["CODEX_ELECTRON_USER_DATA_PATH"] == str(electron)
+    assert "CODEX_WEBVIEW_PORT" not in env
+    assert electron.stat().st_mode & 0o777 == 0o700
+    assert not (manager.home / "primary-electron").exists()
+    assert not manager.bridge(row).paths.root.exists()
+
+
+def test_native_desktop_blocks_redirected_electron_storage(manager):
+    row = manager.add("Secondary account")
+    electron = manager.profile_base(row) / "desktop/native/electron"
+    electron.parent.mkdir(parents=True)
+    primary = manager.home / "primary-electron"
+    primary.mkdir()
+    electron.symlink_to(primary)
+    with patch("subprocess.Popen", side_effect=AssertionError("must not start with shared storage")):
+        with pytest.raises(ProfileError, match="Perfil redirecionado"):
+            manager.launch(row["id"], "desktop")
 
 
 def test_stopping_one_web_profile_never_stops_another_profiles_scope():
@@ -298,17 +384,20 @@ def test_web_open_restarts_only_its_saved_bridge_after_logout_or_reboot(manager)
     bridge.opt_in({"experimental", "unofficial", "unsigned", "same-user-boundary", "no-quota-promise"})
     calls = []
     with patch.object(manager, "bridge", return_value=bridge), \
-         patch.object(manager, "prepare_web_package", side_effect=lambda profile_id: calls.append(profile_id)), \
          patch.object(manager, "check_desktop_socket_path"), \
-         patch.object(manager, "desktop_profiles_supported", return_value=True), \
+         patch.object(bridge, "require_surface"), \
+         patch.object(bridge, "upstream_config", return_value={"mode": "full"}), \
          patch.object(bridge, "launcher_active", return_value=False), \
+         patch.object(bridge, "require_tools_ready") as gate, \
+         patch.object(bridge, "full_connected", return_value=True), \
          patch.object(bridge, "setup", side_effect=lambda **kw: calls.append(kw)), \
          patch.object(bridge, "tools_enable") as enable, \
          patch.object(bridge, "desktop", return_value={"desktop": "started"}) as desktop:
         assert manager.launch(row["id"], "web") == {"desktop": "started"}
-        enable.assert_called_once_with()
+        enable.assert_not_called()
+        gate.assert_called_once_with(bridge.load_state(), need_broker=False)
         desktop.assert_called_once_with("tools")
-    assert calls == [row["id"], {"login_wait": 0}]
+    assert calls == [{"login_wait": 0}]
 
 
 @pytest.mark.parametrize("plan,until,enabled", [
@@ -365,14 +454,19 @@ def test_web_never_silently_opens_without_host_tools(manager):
     with patch.object(manager, "bridge", return_value=bridge), \
          patch.object(manager, "prepare_native"), \
          patch.object(manager, "check_desktop_socket_path"), \
-         patch.object(manager, "desktop_profiles_supported", return_value=True), \
+         patch.object(bridge, "require_surface", return_value="/usr/bin/codex-desktop"), \
+         patch.object(bridge, "upstream_config", return_value={"mode": "full"}), \
+         patch.object(bridge, "route_status", return_value={"active": True}), \
+         patch.object(bridge, "require_tools_ready"), \
          patch.object(bridge, "launcher_active", return_value=True), \
          patch.object(bridge.runner, "port_in_use", return_value=True), \
-         patch.object(bridge, "tools_enable", side_effect=BridgeError("missing permission", "tools-blocked")), \
-         patch.object(bridge, "desktop") as desktop:
+         patch.object(bridge, "tools_enable") as enable, \
+         patch.object(bridge, "require_full_connection", side_effect=BridgeError("missing permission", "tools-blocked")), \
+         patch.object(bridge.runner, "spawn") as spawn:
         with pytest.raises(BridgeError, match="missing permission"):
             manager.launch(row["id"], "web")
-        desktop.assert_not_called()
+        enable.assert_not_called()
+        spawn.assert_not_called()
 
 
 def test_every_web_colour_is_unique_across_native_and_web_windows(manager):
@@ -990,3 +1084,16 @@ def test_web_appearance_reloads_saved_account_color_without_inherited_environmen
     assert bridge.sync_account_theme()
     assert tomllib.loads(bridge.paths.codex_config.read_text())["desktop"]["appearanceDarkChromeTheme"]["accent"] == "#c2410c"
     assert not bridge.sync_account_theme()
+
+
+def test_redirected_profile_cannot_hide_other_accounts(manager):
+    a, b = manager.add("A"), manager.add("B")
+    link = manager.profile_base(a) / "desktop/native/electron"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(manager.home / "missing", target_is_directory=True)
+    rows = {r["id"]: r for r in manager.status()["profiles"]}
+    assert rows[a["id"]]["pathBlocked"] and not rows[a["id"]]["webAccess"]["enabled"]
+    assert rows["current"]["web"]["supported"] and rows[b["id"]]["web"]["supported"]
+    with pytest.raises(ProfileError, match="link simbólico"):
+        manager.native_home(a)
+    assert link.is_symlink()

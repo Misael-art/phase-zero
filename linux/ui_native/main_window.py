@@ -69,7 +69,8 @@ class MainWindow(QMainWindow):
         self.by_id = {action.id: action for action in self.catalog}
         self.cat_meta = {row[0]: row for row in (DASHBOARD, *CATEGORIES)}
         self.runner = CommandRunner(root, self)
-        self.current_category = initial_category or DASHBOARD[0]
+        open_codex = initial_category == "Contas Codex"
+        self.current_category = "Contas e conexões" if open_codex else initial_category or DASHBOARD[0]
         self._product_origin_state = None
         self.pending_action: ActionSpec | None = None
         self.pending_value = ""
@@ -107,6 +108,9 @@ class MainWindow(QMainWindow):
         self._connect_runner()
         self._install_shortcuts()
         self.show_category(self.current_category)
+        if open_codex:
+            page = self.registry.page_for(self.current_category)
+            QTimer.singleShot(0, page.codex_profiles.focus_web_access)
 
     def _build_ui(self) -> None:
         shell = QFrame()
@@ -616,7 +620,9 @@ class MainWindow(QMainWindow):
         name_getter = getattr(page, "product_name", None)
         name = name_getter(app_id) if callable(name_getter) else app_id
         self.page_title.setText(name)
-        self.page_subtitle.setText(f"{app_id} · detalhe do produto")
+        self.page_subtitle.setText(
+            "Aplicativo desktop de IA do Google" if app_id == "app.antigravity" else f"{app_id} · detalhe do produto"
+        )
         self.breadcrumb.set_path("Aplicativos", name)
         self.global_state.setText(f"Produto: {name}")
 
@@ -801,7 +807,10 @@ class MainWindow(QMainWindow):
                 saved = (getattr(page, "_harness_payload", None) or {}).get("requestedWorkspace", "")
                 dialog = HarnessConnectionDialog(self.root, self, saved_workspace=saved)
             else:
-                dialog = ParameterDialog(action, self)
+                page = self.registry.page_for(self.current_category)
+                suggest = getattr(page, "parameter_defaults", None)
+                defaults = suggest(action) if callable(suggest) else None
+                dialog = ParameterDialog(action, self, defaults=defaults or None)
             if dialog.exec() != ParameterDialog.Accepted:
                 if action.id == "ai.deepseek-harness-start":
                     dialog.key.clear()
@@ -874,6 +883,10 @@ class MainWindow(QMainWindow):
         scrollbar.setValue(scrollbar.maximum())
         if self.progress_dialog is not None:
             self.progress_dialog.append_output(text, error)
+            if self.pending_action is not None and self.pending_action.id == "ai.memory-curate":
+                for line in text.splitlines():
+                    if line.startswith("PZ_CURATION_STAGE="):
+                        self.progress_dialog.set_stage(line.partition("=")[2])
 
     def update_progress(self, value: int) -> None:
         self.progress.setRange(0, 100)
@@ -913,8 +926,11 @@ class MainWindow(QMainWindow):
         self.status_dot.style().polish(self.status_dot)
         self.registry.block_all(False)
         self.inspector.setEnabled(True)
+        # Diagnósticos que encontraram problemas terminam com aviso, não
+        # contam como falha pendente do PhaseZero.
         if not result.ok and not is_cancelled:
-            self._failure_count += 1
+            if severity == "error":
+                self._failure_count += 1
         elif not result.preview:
             # A confirmed operation that succeeded clears the pending-failure
             # badge; preview runs must not clear it (no change was applied).
