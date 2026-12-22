@@ -416,10 +416,22 @@ read_claude_metadata() {
 
     gpg --batch --yes --dearmor --output "$keyring" "$key"
     download_atomic "$CLAUDE_REPO_BASE/dists/stable/InRelease" "$inrelease"
-    gpgv --keyring "$keyring" --output "$release" "$inrelease" >/dev/null 2>&1 || {
-        pz_error "Anthropic repository signature verification failed"
+    if ! gpgv --keyring "$keyring" --output "$release" "$inrelease" >/dev/null 2>&1; then
+        # Never consume unverified output. Verify the detached signature independently.
+        release="$work/Release.detached"
+        download_atomic "$CLAUDE_REPO_BASE/dists/stable/Release" "$release"
+        download_atomic "$CLAUDE_REPO_BASE/dists/stable/Release.gpg" "$work/Release.gpg"
+        gpgv --keyring "$keyring" "$work/Release.gpg" "$release" >/dev/null 2>&1 || {
+            pz_error "Anthropic repository signature verification failed"
+            return 1
+        }
+    fi
+    local expires
+    expires="$(sed -n 's/^Valid-Until: //p' "$release")"
+    if [ -n "$expires" ] && ! [ "$(date -d "$expires" +%s)" -gt "$(date +%s)" ]; then
+        pz_error "Índice da Anthropic expirado ou inválido."
         return 1
-    }
+    fi
 
     package_hash="$(
         awk -v target="$packages_rel" '
@@ -469,9 +481,41 @@ read_claude_metadata() {
     IFS=$'\t' read -r CLAUDE_VERSION CLAUDE_FILENAME CLAUDE_SIZE CLAUDE_SHA256 <<< "$record"
 }
 
+CLAUDE_PORTABLE="$HOME/.local/opt/claude-desktop"
+CLAUDE_ENTRY="$APPLICATIONS_DIR/com.anthropic.Claude.desktop"
+
+claude_portable() {
+    [ ! -e "$CLAUDE_ROOT/current" ] && [ ! -L "$CLAUDE_ROOT/current" ] &&
+        [ ! -L "$CLAUDE_PORTABLE" ] && [ -x "$CLAUDE_PORTABLE/usr/bin/claude-desktop" ] &&
+        [ "$(realpath "$CLAUDE_PORTABLE/usr/bin/claude-desktop")" = "$CLAUDE_PORTABLE/usr/lib/claude-desktop/claude-desktop" ] &&
+        grep -Fxq 'X-EmuAtlas-Managed=true' "$CLAUDE_ENTRY" &&
+        grep -Fxq "Exec=$CLAUDE_PORTABLE/usr/bin/claude-desktop %U" "$CLAUDE_ENTRY"
+}
+
+# Read package.json from Electron's ASAR without executing the installed app.
+claude_portable_version() {
+    python3 - "$1/usr/lib/claude-desktop/resources/app.asar" <<'PYTHON'
+import json, re, struct, sys
+with open(sys.argv[1], "rb") as stream:
+    _, size, _, length = struct.unpack("<IIII", stream.read(16))
+    if not 0 < length <= size <= 32 * 1024 * 1024:
+        sys.exit("Invalid Claude ASAR header")
+    entry = json.loads(stream.read(length))["files"]["package.json"]
+    if not 0 < entry["size"] <= 1024 * 1024:
+        sys.exit("Invalid Claude package metadata")
+    stream.seek(8 + size + int(entry["offset"]))
+    version = json.loads(stream.read(entry["size"]))["version"]
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", version):
+        sys.exit("Invalid Claude version")
+    print(version)
+PYTHON
+}
+
 installed_claude_version() {
     if [ -L "$CLAUDE_ROOT/current" ] && [ -f "$CLAUDE_ROOT/current/version" ]; then
         cat "$CLAUDE_ROOT/current/version"
+    elif claude_portable; then
+        claude_portable_version "$CLAUDE_PORTABLE"
     elif [ -f "$CLAUDE_STATE" ]; then
         jq -r '.version // empty' "$CLAUDE_STATE" 2>/dev/null
     fi
@@ -499,6 +543,10 @@ record_foreign_claude_launcher() {
 }
 
 claude_running_pids() {
+    if claude_portable; then
+        pgrep -x claude-desktop || true
+        return
+    fi
     pgrep -f -- "$CLAUDE_ROOT/versions/[^ ]*/app/claude-desktop( |$)" 2>/dev/null || true
 }
 
@@ -514,7 +562,9 @@ check_claude() {
     fi
     jq -n --arg installed "$installed" --arg latest "$CLAUDE_VERSION" --argjson available "$available" \
         --argjson running "$([ -n "$(claude_running_pids)" ] && echo true || echo false)" \
-        '{installed:$installed,latest:$latest,available:$available,running:$running,source:"official-anthropic-apt",signatureVerified:true}'
+        --arg url "$CLAUDE_REPO_BASE/$CLAUDE_FILENAME" --arg size "$CLAUDE_SIZE" --arg sha "$CLAUDE_SHA256" \
+        '{installed:$installed,latest:$latest,available:$available,running:$running,source:"official-anthropic-apt",
+          signatureVerified:true,downloadUrl:$url,sizeBytes:($size|tonumber),sha256:$sha}'
 }
 
 write_claude_launcher() {
@@ -588,7 +638,7 @@ prune_claude_versions() {
     )
 }
 
-install_claude() {
+install_claude() (
     if [ -z "$(installed_claude_version || true)" ] &&
         foreign_desktop_app "Claude Desktop" --name Claude --bin claude-desktop \
             --pacman claude-desktop --flatpak com.anthropic.Claude \
@@ -596,8 +646,15 @@ install_claude() {
         return 0
     fi
     pz_check_deps bsdtar curl gpg gpgv jq sha256sum
-    local work deb ar_dir extracted stage final current_link installed
-    work="$(mktemp -d)"
+    local work deb ar_dir extracted stage final current_link installed portable=false
+    if claude_portable; then
+        portable=true
+        exec 9>"$HOME/.local/opt/.claude-update.lock"
+        flock -n 9 || { pz_error "Outra atualização em andamento."; return 1; }
+        work="$(mktemp -d "$HOME/.local/opt/.claude-update.XXXXXXXX")"
+    else
+        work="$(mktemp -d)"
+    fi
     trap 'rm -rf -- "${work:?}"' EXIT
     read_claude_metadata "$work"
     installed="$(installed_claude_version || true)"
@@ -612,10 +669,36 @@ install_claude() {
         return 0
     fi
 
+    if [ "$portable" = true ]; then
+        [ -n "$installed" ] || { pz_error "Versão local desconhecida."; return 1; }
+        if [ "$(printf '%s\n' "$installed" "$CLAUDE_VERSION" | sort -V | tail -1)" = "$installed" ]; then
+            pz_info "Claude Desktop $installed já está atualizado."
+            return 0
+        fi
+        if [ -n "$(claude_running_pids)" ]; then
+            pz_error "Saia do Claude Desktop e clique em Atualizar novamente."
+            return 1
+        fi
+    fi
+
     deb="$CLAUDE_CACHE/$(basename "$CLAUDE_FILENAME")"
     if [ -f "$deb" ] && ! verify_size_hash "$deb" "$CLAUDE_SIZE" "$CLAUDE_SHA256"; then
         pz_warn "discarding invalid cached Claude package"
         rm -f "$deb"
+    fi
+    if [ ! -f "$deb" ]; then
+        local manual="$HOME/Downloads/${CLAUDE_FILENAME##*/}"
+        if [ -f "$manual" ]; then
+            verify_size_hash "$manual" "$CLAUDE_SIZE" "$CLAUDE_SHA256"
+            deb="$manual"
+        elif [ "$CLAUDE_SIZE" -gt 70000000 ]; then
+            local policy
+            policy="$(folego downloads check --json 2>/dev/null || true)"
+            if ! jq -e '.ok == true and .exempt == true' <<< "$policy" >/dev/null; then
+                pz_error "Baixe $CLAUDE_REPO_BASE/$CLAUDE_FILENAME em $manual e tente novamente ($CLAUDE_SIZE bytes, SHA-256 $CLAUDE_SHA256)."
+                return 1
+            fi
+        fi
     fi
     if [ ! -f "$deb" ]; then
         pz_info "downloading official Claude Desktop $CLAUDE_VERSION"
@@ -625,7 +708,7 @@ install_claude() {
 
     ar_dir="$work/ar"
     extracted="$work/extracted"
-    mkdir -p "$ar_dir" "$extracted" "$CLAUDE_ROOT/versions"
+    mkdir -p "$ar_dir" "$extracted"
     bsdtar -xf "$deb" -C "$ar_dir"
     local data_archive
     data_archive="$(find "$ar_dir" -maxdepth 1 -name 'data.tar.*' -type f -print -quit)"
@@ -638,12 +721,29 @@ install_claude() {
         pz_error "official Claude package has no executable"
         return 1
     }
-    if ldd "$extracted/usr/lib/claude-desktop/claude-desktop" | grep -q 'not found'; then
+    if ! ldd "$extracted/usr/lib/claude-desktop/claude-desktop" > "$work/ldd.log" ||
+        grep -q 'not found' "$work/ldd.log"; then
         pz_error "Claude Desktop has unresolved host libraries"
         ldd "$extracted/usr/lib/claude-desktop/claude-desktop" | grep 'not found' >&2
         return 1
     fi
 
+    if [ "$portable" = true ]; then
+        local backup="$HOME/.local/opt/.claude-backup-$installed"
+        if [ -e "$backup" ] || [ -L "$backup" ] ||
+            [ "$(realpath "$extracted/usr/bin/claude-desktop")" != "$extracted/usr/lib/claude-desktop/claude-desktop" ] ||
+            [ "$(claude_portable_version "$extracted")" != "$CLAUDE_VERSION" ] ||
+            ! claude_portable || [ -n "$(claude_running_pids)" ]; then
+            pz_error "Confira o pacote, o backup $backup e se o Claude está fechado."
+            return 1
+        fi
+        mv -T --no-clobber "$extracted" "$backup"
+        [ ! -e "$extracted" ] || return 1
+        mv --exchange -T "$backup" "$CLAUDE_PORTABLE"
+        pz_info "Claude Desktop $CLAUDE_VERSION instalado. Abra pelo atalho habitual. Backup em $backup"
+        return 0
+    fi
+    mkdir -p "$CLAUDE_ROOT/versions"
     stage="$CLAUDE_ROOT/versions/.${CLAUDE_VERSION}.stage.$$"
     final="$CLAUDE_ROOT/versions/$CLAUDE_VERSION"
     rm -rf "$stage"
@@ -686,7 +786,7 @@ install_claude() {
             notify-send --app-name=PhaseZero "Claude Desktop atualizado" \
                 "Versão $CLAUDE_VERSION instalada. Feche e abra o Claude para usar." >/dev/null 2>&1 || true
     fi
-}
+)
 
 launch_claude() {
     [ -x "$LOCAL_BIN/claude-desktop" ] || {
@@ -1019,7 +1119,14 @@ desktop_status() {
         qwen_sha256="$(jq -r '.sha256 // empty' "$QWEN_STATE" 2>/dev/null || true)"
     fi
     local claude_external="" qwen_external=""
-    if [ ! -x "$CLAUDE_ROOT/current/app/claude-desktop" ]; then
+    local portable=false binary="$CLAUDE_ROOT/current/app/claude-desktop"
+    local launcher="$LOCAL_BIN/claude-desktop" entry="$APPLICATIONS_DIR/claude-desktop.desktop"
+    if claude_portable; then
+        portable=true
+        binary="$CLAUDE_PORTABLE/usr/lib/claude-desktop/claude-desktop"
+        launcher="$CLAUDE_PORTABLE/usr/bin/claude-desktop"
+        entry="$CLAUDE_ENTRY"
+    elif [ ! -x "$binary" ]; then
         claude_external="$(pz_app_already_installed --name Claude --bin claude-desktop \
             --pacman claude-desktop --flatpak com.anthropic.Claude --appimage 'Claude*.AppImage' \
             --desktop-exec claude-desktop 2>/dev/null || true)"
@@ -1032,10 +1139,11 @@ desktop_status() {
     jq -n \
         --arg claudeExternal "${claude_external//$'\t'/: }" \
         --arg qwenExternal "${qwen_external//$'\t'/: }" \
+        --argjson portable "$portable" \
         --arg claudeVersion "$claude_version" \
-        --arg claudeBinary "$CLAUDE_ROOT/current/app/claude-desktop" \
-        --arg claudeLauncher "$LOCAL_BIN/claude-desktop" \
-        --arg claudeDesktopEntry "$APPLICATIONS_DIR/claude-desktop.desktop" \
+        --arg claudeBinary "$binary" \
+        --arg claudeLauncher "$launcher" \
+        --arg claudeDesktopEntry "$entry" \
         --arg codexStatus "$codex_status" \
         --arg codexInstalled "$codex_installed" \
         --arg codexCandidate "$codex_candidate" \
@@ -1045,10 +1153,10 @@ desktop_status() {
         --arg qwenBinary "$QWEN_ROOT/current/Qwen-Code-Desktop-x86_64.AppImage" \
         --arg qwenLauncher "$LOCAL_BIN/qwen-code-desktop" \
         --arg qwenConfigDir "$QWEN_CONFIG_DIR" \
-        --argjson claudeInstalled "$([ -x "$CLAUDE_ROOT/current/app/claude-desktop" ] && echo true || echo false)" \
-        --argjson claudeLauncherOk "$([ -x "$LOCAL_BIN/claude-desktop" ] && echo true || echo false)" \
+        --argjson claudeInstalled "$([ -x "$binary" ] && echo true || echo false)" \
+        --argjson claudeLauncherOk "$([ -x "$launcher" ] && echo true || echo false)" \
         --argjson claudeLauncherManaged "$(claude_launcher_managed && echo true || echo false)" \
-        --argjson claudeDesktopEntryOk "$([ -f "$APPLICATIONS_DIR/claude-desktop.desktop" ] && echo true || echo false)" \
+        --argjson claudeDesktopEntryOk "$([ -f "$entry" ] && echo true || echo false)" \
         --argjson qwenInstalled "$([ -x "$QWEN_ROOT/current/Qwen-Code-Desktop-x86_64.AppImage" ] && echo true || echo false)" \
         --argjson repairedReady "$repaired_ready" \
         --argjson codexCli "$codex_cli" \
@@ -1061,6 +1169,7 @@ desktop_status() {
           schemaVersion: 2,
           claudeDesktop: {
             installed: $claudeInstalled,
+            portable: $portable,
             version: $claudeVersion,
             binary: $claudeBinary,
             launcher: $claudeLauncher,

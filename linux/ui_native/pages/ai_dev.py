@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -595,6 +596,11 @@ class AiDevPage(BasePage):
         self.desktop_state.setAccessibleName("Estado do Claude Desktop")
         self.desktop_state.setWordWrap(True)
         layout.addWidget(self.desktop_state)
+        self.claude_download = QLabel()
+        self.claude_download.setWordWrap(True)
+        self.claude_download.setOpenExternalLinks(True)
+        self.claude_download.hide()
+        layout.addWidget(self.claude_download)
         row = QHBoxLayout()
         row.setSpacing(10)
         self.desktop_install = self._action_button(
@@ -626,6 +632,7 @@ class AiDevPage(BasePage):
 
     def _check_claude_desktop(self) -> None:
         if not self.status_loader.running(_CLAUDE_CHECK_ID):
+            self.claude_download.hide()
             self.desktop_check.setEnabled(False)
             self.desktop_state.setText("● Consultando repositório assinado…")
             self.status_loader.fetch(_CLAUDE_CHECK_ID, ["ai", "desktop", "check-claude"])
@@ -693,7 +700,14 @@ class AiDevPage(BasePage):
         installed = claude.get("installed") if isinstance(claude.get("installed"), bool) else None
         external = str(claude.get("externalInstall") or "")
         self._claude_installed = installed
+        self.claude_download.hide()
         self._claude_external = bool(external)
+        self._claude_portable = claude.get("portable") is True
+        self.desktop_auto.setVisible(not self._claude_portable)
+        if self.desktop_update is not None:
+            self.desktop_update.setToolTip(
+                "Confere a versão oficial e preserva o atalho. Feche o Claude antes de instalar."
+                if self._claude_portable else self.by_id["ai.desktop.claude.update"].description)
         enabled = (payload.get("updater") or {}).get("timerEnabled")
         self._updates_on = enabled if isinstance(enabled, bool) else None
         if installed is None:
@@ -704,6 +718,10 @@ class AiDevPage(BasePage):
                                   "success")
         elif not installed:
             self._set_label_state(self.desktop_state, "● Claude Desktop não instalado", "info")
+        elif self._claude_portable:
+            self._set_label_state(self.desktop_state,
+                                  f"● Claude Desktop {claude.get('version') or '· versão desconhecida'} · feche o app antes de instalar uma nova versão",
+                                  "info")
         elif claude.get("launcherManaged") is False:
             self._set_label_state(self.desktop_state,
                                   f"● Claude Desktop {claude.get('version')} · atalho de outro instalador; use Atualizar para reparar",
@@ -717,9 +735,19 @@ class AiDevPage(BasePage):
 
     def _on_claude_check(self, payload: dict) -> None:
         latest, installed = payload.get("latest"), payload.get("installed")
+        self.claude_download.hide()
         if payload.get("available"):
+            url = str(payload.get("downloadUrl", ""))
+            if (payload.get("signatureVerified") is True and
+                    re.fullmatch(r"https://downloads\.claude\.ai/claude-desktop/apt/stable/pool/main/c/"
+                                 r"claude-desktop/claude-desktop_[0-9.]+_(?:amd64|arm64)\.deb", url)):
+                self.claude_download.setText(
+                    f'<a href="{url}">Baixar pacote oficial</a> · Salve em Downloads e clique em Atualizar Claude Desktop.')
+                self.claude_download.show()
             text = f"● Nova versão {latest} disponível (instalada: {installed or 'nenhuma'})"
-            if payload.get("running"):
+            if payload.get("running") and getattr(self, "_claude_portable", False):
+                text += " · saia do Claude antes de atualizar"
+            elif payload.get("running"):
                 text += " · o app aberto segue na versão atual até reabrir"
             self._set_label_state(self.desktop_state, text, "warning")
         elif payload.get("available") is False and installed and latest:

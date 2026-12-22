@@ -648,3 +648,29 @@ CI de entrada `bb0afd7e` teve `shell-test` falhando em hot-backup SQLite do
 Homelab (REV-002), observado antes deste incremento; logs preservados. Não foi
 reproduzido em main nesta sessão nem alterado fora da frente. PR permanece
 draft; merge/release dependem dos gates pendentes e da prova de ferramentas.
+
+### Claude Desktop portátil no BigLinux — 2026-12-22
+
+Base `66a1906`, PR #132. IA & Dev → Apps desktop de IA → Atualizar Claude Desktop.
+O atalho EmuAtlas com destino exato em `~/.local/opt/claude-desktop` mantém
+perfil e caminho. A ação verifica a versão dentro de app.asar. Se houver
+versão nova, saia do app antes de atualizar. Para download manual, clique em
+Verificar atualização, salve o pacote oficial em `~/Downloads` e clique em
+Atualizar Claude Desktop. O gerenciador confere tamanho, SHA-256 e bibliotecas.
+Outros instaladores externos continuam responsáveis pelas próprias cópias.
+
+Prova no BigLinux amd64 com Fôlego, um job, reserva de 1536 MiB de RAM e
+1600 MiB de disco. Upgrade real 6.28899.6 → 19.39161.7 com autorização
+pontual para download de 204822744 bytes. InRelease falhou, Release.gpg
+validou Release com a chave fixada da Anthropic. Índice e pacote conferidos.
+Janela aberta e sessão preservada. Para reverter esse par, com o app fechado
+e versões conferidas, em `~/.local/opt` use
+`mv --exchange -T .claude-backup-6.28899.6 claude-desktop`.
+As próximas trocas preservam o backup pelo número da versão anterior.
+
+Passaram linux-claude-portable.sh, linux-ai-desktop.sh e os 12 testes de
+test_ai_quota_card.py com Qt offscreen em ambiente compatível. O doctor
+local não encontrou venv-ui, ShellCheck, Xvfb ou qemu-img. Na cópia instalada
+o botão em cartão de 640 × 350 emitiu `pz ai desktop update-claude`.
+Comando repetido confirmou a versão assinada sem reinstalar. Conversa ativa
+mostrou Opus 5.5 Extra. Confirmar 5.6 pelo seletor da conta separadamente.

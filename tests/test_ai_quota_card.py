@@ -201,3 +201,32 @@ def test_empty_update_check_never_claims_latest_version(qapp, monkeypatch, tmp_p
     page._on_claude_check({})
     assert 'desconhecida' in page.desktop_state.text()
     assert page.desktop_state.property('state') == 'warning'
+
+
+def test_portable_claude_update_preserves_single_launcher(qapp, monkeypatch, tmp_path):
+    page = build_page(monkeypatch, tmp_path)
+    requested = []
+    page.action_requested.connect(requested.append)
+    page._on_status_ready("ai.desktop.status", "", {
+        "claudeDesktop": {"installed": True, "portable": True, "version": "19.39161.7",
+                          "launcherManaged": False},
+        "updater": {"timerEnabled": False}})
+    assert page.desktop_install.isHidden() and page.desktop_auto.isHidden()
+    assert not page.desktop_update.isHidden() and page.desktop_update.isEnabled()
+    assert "19.39161.7" in page.desktop_state.text()
+    assert "reparar" not in page.desktop_state.text()
+    page.desktop_update.click()
+    assert requested[-1].id == "ai.desktop.claude.update"
+    page._on_status_ready("ai.desktop.claude.check", "", {
+        "installed": "19.39161.7", "latest": "20.0.0", "available": True, "running": True})
+    assert "saia do Claude" in page.desktop_state.text()
+    release = {"available": True, "signatureVerified": True, "latest": "20.0.0",
+               "downloadUrl": "https://downloads.claude.ai/claude-desktop/apt/stable/pool/main/c/"
+                              "claude-desktop/claude-desktop_20.0.0_amd64.deb"}
+    page._on_claude_check(release)
+    assert not page.claude_download.isHidden()
+    page._on_claude_check({**release, "downloadUrl": "https://example.com/test.deb"})
+    assert page.claude_download.isHidden()
+    page._on_status_ready("ai.desktop.status", "", {
+        "claudeDesktop": {"installed": False, "externalInstall": "flatpak"}})
+    assert page.desktop_update.isHidden() and page.desktop_install.isHidden()
